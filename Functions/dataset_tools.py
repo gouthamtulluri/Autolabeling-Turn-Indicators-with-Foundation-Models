@@ -10,8 +10,6 @@ import torchvision # Added for custom NMS (IOU filtering)
 from PIL import Image
 from transformers import Sam3Processor, Sam3Model
 
-
-
 # ==========================================
 # Python function to visualise raw data from Driving Dataset
 # ==========================================
@@ -89,74 +87,9 @@ def explain_data_structure(sequence_root_path):
     else:
         print("\nCould not find a list of 'tracks' in the JSON.")
 
-
-
-
-# ==========================================
-# Python function to load raw data into Pandas Dataframe for coding.
-# ==========================================
-
-def load_tracks_to_dataframe(annot_path):
-    """
-    Flattens a track-based JSON into a Pandas DataFrame where each row 
-    is a single observation of an object at a specific timestamp.
-    """
-    with open(annot_path, 'r') as f:
-        data = json.load(f)
-        
-    track_list = data.get('tracks', [])
-    if not track_list:
-        print("❌ No tracks found to load.")
-        return None
-        
-    print(f"Unrolling {len(track_list)} tracks into a flat DataFrame...")
-    
-    flat_records = []
-    
-    for track in track_list:
-        track_id = track.get('track_id')
-        obj_type = track.get('object_type')
-        
-        # Grab the arrays
-        timestamps = track.get('timestamps', [])
-        positions = track.get('positions', [])
-        orientations = track.get('orientations', [])
-        dimensions = track.get('dimensions', [])
-        
-        # Loop through time and create a single record for every "tick"
-        for i in range(len(timestamps)):
-            
-            # Safely extract data, handling cases where arrays might be uneven
-            pos = positions[i] if i < len(positions) else [np.nan, np.nan, np.nan]
-            dim = dimensions[i] if i < len(dimensions) else [np.nan, np.nan, np.nan]
-            ori = orientations[i] if i < len(orientations) else np.nan
-            
-            flat_records.append({
-                'track_id': track_id,
-                'object_type': obj_type,
-                'timestamp': timestamps[i],
-                'x': pos[0],
-                'y': pos[1],
-                'z': pos[2],
-                'yaw': ori,
-                'length': dim[0],
-                'width': dim[1],
-                'height': dim[2]
-            })
-            
-    # Convert the list of dictionaries into a Pandas DataFrame
-    df = pd.DataFrame(flat_records)
-    
-    # Sort chronologically, then by track ID for clean reading
-    df = df.sort_values(by=['timestamp', 'track_id']).reset_index(drop=True)
-    
-    print(f"✅ Success! Created DataFrame with {len(df)} total observations.")
-    
-    return df
-
-   # =======================
-    # LOAD NATIVE SAM3 MODEL 
-    # =======================      
+# =======================
+# LOAD NATIVE SAM3 MODEL 
+# =======================      
             
 def run_dynamic_sam3_pipeline(
     hf_token,
