@@ -9,15 +9,20 @@ from PIL import Image
 # ==========================================
 # 1. 2D NATIVE DETECTION VISUALIZER
 # ==========================================
-def visualize_2d_image(df_camera_boxes, target_camera, sync_table, seq_dir, num_samples=10, target_track_id=None, target_object_type=None):
+def visualize_2d_image(df_camera_boxes, target_camera, sync_table, seq_dir, num_samples=10, target_track_id=None, target_object_type=None, calib_data=None, apply_undistortion=True):
     """
     Visualizes projected bounding boxes.
     - Filter by target_track_id, target_object_type, or BOTH simultaneously.
     - If neither is provided, randomly samples an even spread of all objects.
+    - Optionally applies fisheye undistortion to the images.
     """
     if df_camera_boxes.empty:
         print(f"❌ No bounding boxes found for {target_camera}.")
         return
+
+    # Safety check: We need the calibration file if we want to undistort
+    if apply_undistortion and calib_data is None:
+        raise ValueError("You must provide 'calib_data' if apply_undistortion is set to True.")
 
     # Unified Filtering Logic (Handles either, both, or neither!)
     df_target = df_camera_boxes.copy()
@@ -68,6 +73,10 @@ def visualize_2d_image(df_camera_boxes, target_camera, sync_table, seq_dir, num_
 
     fig.patch.set_facecolor('#1e1e1e')
 
+    # Extract the native undistort function if requested
+    if apply_undistortion:
+        undistort_function = calib_data['cameras'][target_camera]['undistort_function']
+
     # Loop through the selected timestamps and plot them
     for ax, ts in zip(axes, sample_timestamps):
         ts_idx = sync_table['timestamp_nanoseconds'].index(ts)
@@ -79,9 +88,20 @@ def visualize_2d_image(df_camera_boxes, target_camera, sync_table, seq_dir, num_
             print(f"⚠️ Image missing: {img_path}")
             continue
             
-        img = plt.imread(img_path)
-        ax.imshow(img)
-        ax.set_title(f"{target_camera} | Master TS: {ts} | File: {img_filename}", color='white', fontsize=14, pad=10)
+        # Load image via OpenCV (Native Video Pipeline Standard)
+        raw_img = cv2.imread(img_path)
+        img_rgb = cv2.cvtColor(raw_img, cv2.COLOR_BGR2RGB)
+        
+        # Apply the flattening math if the flag is True
+        if apply_undistortion:
+            display_img = undistort_function(img_rgb)
+            title_suffix = "(Mathematically Undistorted)"
+        else:
+            display_img = img_rgb
+            title_suffix = "(Raw Fisheye View)"
+
+        ax.imshow(display_img)
+        ax.set_title(f"{target_camera} {title_suffix} | Master TS: {ts} | File: {img_filename}", color='white', fontsize=14, pad=10)
         ax.axis('off')
 
         boxes_in_frame = df_camera_boxes[df_camera_boxes['timestamp'] == ts]
@@ -89,11 +109,13 @@ def visualize_2d_image(df_camera_boxes, target_camera, sync_table, seq_dir, num_
         # Draw the bounding boxes
         for _, row in boxes_in_frame.iterrows():
             
+            # The teammate's filtering check 
             if target_track_id is not None and row['track_id'] != target_track_id:
                 continue
             if target_object_type is not None and row['object_type'] != target_object_type:
                 continue
 
+            # Dynamic styling based on filter
             if target_track_id is not None:
                 color, line_weight = 'yellow', 4
             elif target_object_type is not None:
@@ -121,14 +143,19 @@ def visualize_2d_image(df_camera_boxes, target_camera, sync_table, seq_dir, num_
 # ==========================================
 # 2. POST-ASSOCIATION SUCCESS VISUALIZER
 # ==========================================
-def visualize_successful_detections(df_results, camera_dataframes, sync_table, data_root, prompt_text, num_images=5):
+def visualize_successful_detections(df_results, camera_dataframes, sync_table, data_root, prompt_text, num_images=5, calib_data=None, apply_undistortion=True):
     """
     Merges SAM 3.1 results with original 2D bounding boxes and plots 
     the top N most confident detections. Maps column names dynamically.
+    Optionally applies fisheye undistortion to perfectly align with 3D boxes.
     """
     if df_results is None or df_results.empty:
         print("❌ No successful results to visualize.")
         return
+
+    # Safety check
+    if apply_undistortion and calib_data is None:
+        raise ValueError("You must provide 'calib_data' if apply_undistortion is set to True.")
 
     if isinstance(camera_dataframes, dict):
         df_master_boxes = pd.concat(camera_dataframes.values(), ignore_index=True)
@@ -179,9 +206,21 @@ def visualize_successful_detections(df_results, camera_dataframes, sync_table, d
             print(f"⚠️ Could not find image: {image_path}")
             continue
 
-        img = Image.open(image_path)
+        # --- OpenCV Image Loading & Undistortion ---
+        raw_img = cv2.imread(image_path)
+        img_rgb = cv2.cvtColor(raw_img, cv2.COLOR_BGR2RGB)
+        
+        if apply_undistortion:
+            undistort_function = calib_data['cameras'][cam]['undistort_function']
+            display_img = undistort_function(img_rgb)
+            title_tag = "(Undistorted)"
+        else:
+            display_img = img_rgb
+            title_tag = "(Raw Fisheye)"
+        # -------------------------------------------
+
         fig, ax = plt.subplots(figsize=(12, 8))
-        ax.imshow(img)
+        ax.imshow(display_img)
 
         cx, cy = row['center_x'], row['center_y']
         w, h = row['box_width'], row['box_height']
@@ -195,7 +234,7 @@ def visualize_successful_detections(df_results, camera_dataframes, sync_table, d
         ax.add_patch(rect)
 
         label_text = (
-            f"{row['object_type']} ({row['track_id']})\n"
+            f"{row['object_type']} ({row['track_id']}) {title_tag}\n"
             f"Camera: {cam}\n"
             f"Image TS: {img_time}\n"
             f"Prompt: '{prompt_text}'\n"
@@ -221,11 +260,13 @@ def generate_dynamic_visualizations(
     output_base_root="runs/native_sam3_synchronized",
     vis_base_root="runs/native_sam3_visualizations",
     frames_per_folder=5,
-    show_inline_preview=True
+    show_inline_preview=True,
+    apply_undistortion=True  # <--- Added parameter
 ):
     """
     Dynamically scans dataset folders, stitches input/output images side-by-side, 
     and saves the collages into organized visualization directories.
+    Optionally undistorts the input images so they match the SAM3 outputs.
     """
     if not os.path.exists(data_root):
         print(f"❌ Error: Cannot find root data folder: {data_root}")
@@ -256,6 +297,17 @@ def generate_dynamic_visualizations(
         all_frame_columns = [col for col in df.columns if str(col).isdigit()]
         frame_columns = all_frame_columns[:frames_per_folder] if frames_per_folder else all_frame_columns
         
+        # --- Dynamically load calibration for this specific folder ---
+        calib_data = None
+        if apply_undistortion:
+            from driving_dataset_scripts.utils.common import load_calibration_file
+            calib_path = os.path.join(base_data_dir, "calibration.json")
+            if os.path.exists(calib_path):
+                calib_data = load_calibration_file(calib_path)
+            else:
+                print(f"⚠️ Missing calibration.json in {run_folder}. Skipping undistortion.")
+        # -------------------------------------------------------------
+
         print(f"🔍 Stitching inspections for {len(frame_columns)} timestamps in {run_folder}...")
         
         for frame_step in frame_columns:
@@ -275,16 +327,26 @@ def generate_dynamic_visualizations(
                     img_in = cv2.imread(input_path)
                     if img_in is not None:
                         img_in = cv2.cvtColor(img_in, cv2.COLOR_BGR2RGB)
+                        
+                        # Apply Undistortion to the Input!
+                        if apply_undistortion and calib_data:
+                            undistort_function = calib_data['cameras'][cam]['undistort_function']
+                            img_in = undistort_function(img_in)
+                            axes[idx, 0].set_title(f"INPUT: {cam} (Undistorted)", fontsize=16)
+                        else:
+                            axes[idx, 0].set_title(f"INPUT: {cam} (Raw Fisheye)", fontsize=16)
+                            
                         axes[idx, 0].imshow(img_in)
                     else:
                         axes[idx, 0].text(0.5, 0.5, '❌ Corrupt Input Image', ha='center', fontsize=15)
                 else:
                     axes[idx, 0].text(0.5, 0.5, '❌ Input Image Not Found', ha='center', fontsize=15)
+                    axes[idx, 0].set_title(f"INPUT: {cam}", fontsize=16)
                     
-                axes[idx, 0].set_title(f"INPUT: {cam}", fontsize=16)
                 axes[idx, 0].axis('off') 
                 
                 # --- RIGHT COLUMN: SAM 3.1 Output Image ---
+                # (Since our pipeline fed SAM3 undistorted images, the output is already undistorted)
                 if os.path.exists(output_path):
                     img_out = cv2.imread(output_path)
                     if img_out is not None:
@@ -295,7 +357,7 @@ def generate_dynamic_visualizations(
                 else:
                     axes[idx, 1].text(0.5, 0.5, '❌ Output Not Generated', ha='center', fontsize=15)
                     
-                axes[idx, 1].set_title(f"OUTPUT: {cam}", fontsize=16)
+                axes[idx, 1].set_title(f"OUTPUT: {cam} (SAM3 Mask)", fontsize=16)
                 axes[idx, 1].axis('off')
                 
             plt.tight_layout(rect=[0, 0, 1, 0.98]) 

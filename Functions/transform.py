@@ -159,3 +159,44 @@ def generate_camera_transform(target_camera, sync_table, calib_data, annots_time
         df_camera_boxes['y_max'] = (df_camera_boxes['y'] + (df_camera_boxes['length'] / 2.0)).round().astype(int)
         
     return df_camera_boxes
+
+def apply_bounding_box_padding(camera_dataframes_dict, padding_factor=0.10, img_w=1920, img_h=1080):
+    """
+    Expands the bounding boxes for all cameras in the dictionary by a given percentage.
+    Strictly clamps the resulting coordinates to the image boundaries to prevent SAM3 errors.
+    
+    padding_factor: 0.10 means a 10% increase in width and length.
+    """
+    padded_dict = {}
+    
+    for cam_name, df in camera_dataframes_dict.items():
+        if df.empty:
+            padded_dict[cam_name] = df.copy()
+            continue
+            
+        # Create a working copy to preserve your original math
+        df_padded = df.copy()
+        
+        # 1. Stretch the dimensions by the padding factor
+        new_width = df_padded['width'] * (1.0 + padding_factor)
+        new_length = df_padded['length'] * (1.0 + padding_factor)
+        
+        # 2. Recalculate the outer boundaries pushing outward from the center (x, y)
+        df_padded['x_min'] = df_padded['x'] - (new_width / 2.0)
+        df_padded['y_min'] = df_padded['y'] - (new_length / 2.0)
+        df_padded['x_max'] = df_padded['x'] + (new_width / 2.0)
+        df_padded['y_max'] = df_padded['y'] + (new_length / 2.0)
+        
+        # 3. Strictly clamp the boundaries so they cannot fall off the image canvas
+        df_padded['x_min'] = df_padded['x_min'].clip(lower=0).round().astype(int)
+        df_padded['y_min'] = df_padded['y_min'].clip(lower=0).round().astype(int)
+        df_padded['x_max'] = df_padded['x_max'].clip(upper=img_w).round().astype(int)
+        df_padded['y_max'] = df_padded['y_max'].clip(upper=img_h).round().astype(int)
+        
+        # Update the visual width/length to match the new clamped box
+        df_padded['width'] = df_padded['x_max'] - df_padded['x_min']
+        df_padded['length'] = df_padded['y_max'] - df_padded['y_min']
+        
+        padded_dict[cam_name] = df_padded
+        
+    return padded_dict

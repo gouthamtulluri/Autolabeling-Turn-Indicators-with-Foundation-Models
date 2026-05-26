@@ -14,9 +14,8 @@ import matplotlib.patches as patches
 # ==========================================
 # 1. SAM 3.1 MASK GENERATION
 # ==========================================
-def generate_sam3_masks(image_path, text_prompt, processor, model, device, conf_threshold=0.15, mask_threshold=0.5):
+def generate_sam3_masks(image, text_prompt, processor, model, device, conf_threshold=0.15, mask_threshold=0.5):
     """Generates masks with tunable confidence and boundary strictness."""
-    image = Image.open(image_path).convert("RGB")
     orig_w, orig_h = image.size
 
     inputs = processor(images=image, text=text_prompt, return_tensors="pt").to(device)
@@ -85,7 +84,8 @@ def associate_masks_to_boxes(df_2d_boxes, masks, scores, containment_threshold=0
 # ==========================================
 def process_all_valid_images_with_sam(
     camera_dataframes, 
-    sync_table,            
+    sync_table, 
+    calib_data,
     data_root, 
     processor, 
     model, 
@@ -162,8 +162,23 @@ def process_all_valid_images_with_sam(
         if not os.path.exists(image_path): 
             continue 
 
+        # --- NEW UNDISTORTION LOGIC ---
+        # 1. Load via OpenCV (matches native dataset pipeline)
+        raw_img = cv2.imread(image_path)
+        img_rgb = cv2.cvtColor(raw_img, cv2.COLOR_BGR2RGB)
+        
+        # 2. Flatten the fisheye curvature
+        undistort_function = calib_data['cameras'][cam]['undistort_function']
+        flat_img = undistort_function(img_rgb)
+        
+        # 3. Convert flat numpy array back to PIL Image for SAM3
+        pil_image = Image.fromarray(flat_img)
+        # ------------------------------
+
+        # Pass the pre-processed pil_image instead of the image_path
         masks, scores = generate_sam3_masks(
-            image_path=image_path, text_prompt=prompt, processor=processor, 
+            image=pil_image,  # <--- CHANGED HERE
+            text_prompt=prompt, processor=processor, 
             model=model, device=device, conf_threshold=sam_conf_threshold, 
             mask_threshold=sam_mask_threshold
         )
