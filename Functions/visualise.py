@@ -300,7 +300,7 @@ def generate_dynamic_visualizations(
         # --- Dynamically load calibration for this specific folder ---
         calib_data = None
         if apply_undistortion:
-            from driving_dataset_scripts.utils.common import load_calibration_file
+            from Functions.common import load_calibration_file
             calib_path = os.path.join(base_data_dir, "calibration.json")
             if os.path.exists(calib_path):
                 calib_data = load_calibration_file(calib_path)
