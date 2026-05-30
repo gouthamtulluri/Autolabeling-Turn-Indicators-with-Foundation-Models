@@ -5,6 +5,10 @@ import pandas as pd
 import matplotlib.pyplot as plt
 import matplotlib.patches as patches
 from PIL import Image
+import torch
+import torch.nn.functional as F
+import matplotlib.cm as cm
+import matplotlib.colors as mcolors
 
 # ==========================================
 # 1. 2D NATIVE DETECTION VISUALIZER
@@ -139,35 +143,41 @@ def visualize_2d_image(df_camera_boxes, target_camera, sync_table, seq_dir, num_
     plt.tight_layout()
     plt.show()
 
-
 # ==========================================
-# 2. POST-ASSOCIATION SUCCESS VISUALIZER
+# 2. POST-ASSOCIATION SUCCESS VISUALIZER (DISK READING)
 # ==========================================
 def visualize_successful_detections(df_results, camera_dataframes, sync_table, data_root, prompt_text, num_images=5, calib_data=None, apply_undistortion=True):
     """
-    Merges SAM 3.1 results with original 2D bounding boxes and plots 
-    the top N most confident detections. Maps column names dynamically.
-    Optionally applies fisheye undistortion to perfectly align with 3D boxes.
+    Merges SAM 3.1 results with original 2D boxes and plots the overlay 
+    by dynamically loading the mask arrays from the hard drive.
     """
     if df_results is None or df_results.empty:
         print("❌ No successful results to visualize.")
         return
 
-    # Safety check
     if apply_undistortion and calib_data is None:
         raise ValueError("You must provide 'calib_data' if apply_undistortion is set to True.")
 
     if isinstance(camera_dataframes, dict):
-        df_master_boxes = pd.concat(camera_dataframes.values(), ignore_index=True)
+        valid_dfs = []
+        for cam, df in camera_dataframes.items():
+            if not df.empty:
+                df_copy = df.copy()
+                if 'camera' not in df_copy.columns:
+                    df_copy['camera'] = cam
+                valid_dfs.append(df_copy)
+        
+        if not valid_dfs:
+            print("❌ Master bounding box dictionary is empty.")
+            return
+            
+        df_master_boxes = pd.concat(valid_dfs, ignore_index=True)
     else:
         df_master_boxes = camera_dataframes.copy()
 
     if 'x' in df_master_boxes.columns and 'center_x' not in df_master_boxes.columns:
         df_master_boxes = df_master_boxes.rename(columns={
-            'x': 'center_x', 
-            'y': 'center_y', 
-            'width': 'box_width', 
-            'length': 'box_height'
+            'x': 'center_x', 'y': 'center_y', 'width': 'box_width', 'length': 'box_height'
         })
 
     df_merged = pd.merge(
@@ -185,7 +195,7 @@ def visualize_successful_detections(df_results, camera_dataframes, sync_table, d
     df_plot = df_sorted.head(num_images)
 
     print("="*60)
-    print(f"🖼️ VISUALIZING TOP {len(df_plot)} '{prompt_text}' DETECTIONS")
+    print(f"🖼️ VISUALIZING TOP {len(df_plot)} '{prompt_text}' DETECTIONS (WITH MASKS)")
     print("="*60)
 
     for index, row in df_plot.iterrows():
@@ -196,18 +206,18 @@ def visualize_successful_detections(df_results, camera_dataframes, sync_table, d
             ts_idx = sync_table['timestamp_nanoseconds'].index(master_ts)
             img_time = int(sync_table[cam][ts_idx][0])
         except (ValueError, IndexError, KeyError):
-            print(f"⚠️ Sync failed for {cam} at TS {master_ts}")
             continue
             
         score = row['sam_confidence']
         image_path = os.path.join(data_root, cam, f"{img_time}.jpg")
         
         if not os.path.exists(image_path):
-            print(f"⚠️ Could not find image: {image_path}")
             continue
 
-        # --- OpenCV Image Loading & Undistortion ---
         raw_img = cv2.imread(image_path)
+        if raw_img is None:
+            continue
+            
         img_rgb = cv2.cvtColor(raw_img, cv2.COLOR_BGR2RGB)
         
         if apply_undistortion:
@@ -217,10 +227,18 @@ def visualize_successful_detections(df_results, camera_dataframes, sync_table, d
         else:
             display_img = img_rgb
             title_tag = "(Raw Fisheye)"
-        # -------------------------------------------
 
         fig, ax = plt.subplots(figsize=(12, 8))
         ax.imshow(display_img)
+
+        # ---> NEW: READ THE MASK FROM DISK ON THE FLY <---
+        if 'mask_path' in row and pd.notna(row['mask_path']) and os.path.exists(row['mask_path']):
+            mask_array = np.load(row['mask_path'])
+            # Create glowing Cyan overlay (R=0, G=1, B=1) at 55% opacity
+            color_overlay = np.zeros((mask_array.shape[0], mask_array.shape[1], 4))
+            color_overlay[mask_array > 0] = [0, 1, 1, 0.55] 
+            ax.imshow(color_overlay)
+        # --------------------------------------------------
 
         cx, cy = row['center_x'], row['center_y']
         w, h = row['box_width'], row['box_height']
@@ -250,8 +268,7 @@ def visualize_successful_detections(df_results, camera_dataframes, sync_table, d
         plt.axis('off')
         plt.tight_layout()
         plt.show()
-
-
+        
 # ==========================================
 # 3. BATCH COLLAGE MASK STITCHER
 # ==========================================
@@ -373,3 +390,205 @@ def generate_dynamic_visualizations(
 
     print(f"\n✅ All visualizations complete! Organized by dataset in: '{vis_base_root}/'")
     return True
+# ==========================================
+# 4. TRUE LOGIT HEATMAP VISUALIZER (WITH LEGEND)
+# ==========================================
+def visualize_true_logit_heatmaps(
+    df_results, camera_dataframes, sync_table, data_root, prompt_text, 
+    processor, model, device, 
+    num_images=5, calib_data=None, apply_undistortion=True
+):
+    """
+    Standalone add-on function that reruns SAM 3.1 on the top detections to extract raw logits.
+    Generates a true probability heatmap where color and opacity are driven strictly by the AI's neural certainty.
+    Includes a visual colorbar legend.
+    """
+
+    if df_results is None or df_results.empty:
+        print("❌ No successful results to visualize.")
+        return
+
+    if apply_undistortion and calib_data is None:
+        raise ValueError("You must provide 'calib_data' if apply_undistortion is set to True.")
+
+    # 1. Flatten the dictionary into a master DataFrame
+    if isinstance(camera_dataframes, dict):
+        valid_dfs = []
+        for cam, df in camera_dataframes.items():
+            if not df.empty:
+                df_copy = df.copy()
+                if 'camera' not in df_copy.columns:
+                    df_copy['camera'] = cam
+                valid_dfs.append(df_copy)
+        
+        if not valid_dfs:
+            print("❌ Master bounding box dictionary is empty.")
+            return
+        df_master_boxes = pd.concat(valid_dfs, ignore_index=True)
+    else:
+        df_master_boxes = camera_dataframes.copy()
+
+    # 2. Map coordinates and merge
+    if 'x' in df_master_boxes.columns and 'center_x' not in df_master_boxes.columns:
+        df_master_boxes = df_master_boxes.rename(columns={
+            'x': 'center_x', 'y': 'center_y', 'width': 'box_width', 'length': 'box_height'
+        })
+
+    df_merged = pd.merge(
+        df_results, df_master_boxes, 
+        on=['camera', 'track_id', 'timestamp', 'object_type'], 
+        how='inner'
+    )
+
+    if df_merged.empty:
+        print("❌ Merge failed. Could not match SAM results back to original boxes.")
+        return
+
+    df_sorted = df_merged.sort_values(by='sam_confidence', ascending=False).reset_index(drop=True)
+    df_plot = df_sorted.head(num_images)
+
+    print("="*60)
+    print(f"🧠 VISUALIZING TOP {len(df_plot)} '{prompt_text}' DETECTIONS (TRUE LOGITS)")
+    print("="*60)
+
+    # 3. Drawing Loop
+    for index, row in df_plot.iterrows():
+        cam = row['camera']
+        master_ts = row['timestamp']
+        
+        try:
+            ts_idx = sync_table['timestamp_nanoseconds'].index(master_ts)
+            img_time = int(sync_table[cam][ts_idx][0])
+        except (ValueError, IndexError, KeyError):
+            continue
+            
+        score = row['sam_confidence']
+        image_path = os.path.join(data_root, cam, f"{img_time}.jpg")
+        
+        if not os.path.exists(image_path):
+            continue
+
+        raw_img = cv2.imread(image_path)
+        if raw_img is None:
+            continue
+            
+        img_rgb = cv2.cvtColor(raw_img, cv2.COLOR_BGR2RGB)
+        
+        if apply_undistortion:
+            undistort_function = calib_data['cameras'][cam]['undistort_function']
+            display_img = undistort_function(img_rgb)
+            title_tag = "(Undistorted)"
+        else:
+            display_img = img_rgb
+            title_tag = "(Raw Fisheye)"
+
+        # ---> TRUE LOGIT EXTRACTION <---
+        pil_image = Image.fromarray(display_img)
+        orig_w, orig_h = pil_image.size
+
+        inputs = processor(images=pil_image, text=prompt_text, return_tensors="pt").to(device)
+        inputs = {k: v.to(torch.float16) if v.dtype == torch.float32 else v for k, v in inputs.items()}
+
+        with torch.no_grad():
+            outputs = model(**inputs)
+
+        # Safely reshape raw logits
+        logits = outputs.pred_masks
+        logits = logits.view(-1, 1, logits.shape[-2], logits.shape[-1])
+        
+        # Interpolate the low-res model logits back up to the high-res original image size
+        resized_logits = F.interpolate(logits, size=(orig_h, orig_w), mode="bilinear", align_corners=False)
+        
+        # Convert logits to true 0.0 - 1.0 probabilities using sigmoid
+        probabilities = torch.sigmoid(resized_logits).squeeze().cpu().numpy()
+        
+        if probabilities.ndim == 2:
+            probabilities = np.expand_dims(probabilities, axis=0)
+
+        # Find the specific logit map that matches our saved binary mask
+        best_prob_map = None
+        if 'mask_path' in row and pd.notna(row['mask_path']) and os.path.exists(row['mask_path']):
+            saved_binary_mask = np.load(row['mask_path']).astype(bool)
+            best_iou = 0
+            
+            for prob_map in probabilities:
+                temp_binary = prob_map > 0.5 
+                intersection = np.logical_and(saved_binary_mask, temp_binary).sum()
+                union = np.logical_or(saved_binary_mask, temp_binary).sum()
+                
+                if union > 0:
+                    iou = intersection / union
+                    if iou > best_iou:
+                        best_iou = iou
+                        best_prob_map = prob_map
+                        
+        if best_prob_map is None:
+            best_prob_map = probabilities[0] 
+        # -------------------------------
+
+        fig, ax = plt.subplots(figsize=(12, 8))
+        ax.imshow(display_img)
+
+        # ---> RENDER THE TRUE PROBABILITY HEATMAP <---
+        # Map 0.0-1.0 probabilities to a 0-255 grayscale image for OpenCV
+        heatmap_gray = (best_prob_map * 255).astype(np.uint8)
+        
+        # Apply INFERNO colormap (Black -> Purple -> Orange -> Yellow)
+        heatmap_color = cv2.applyColorMap(heatmap_gray, cv2.COLORMAP_INFERNO)
+        heatmap_color = cv2.cvtColor(heatmap_color, cv2.COLOR_BGR2RGB)
+        
+        color_overlay = np.zeros((orig_h, orig_w, 4))
+        color_overlay[..., :3] = heatmap_color / 255.0 
+        
+        # Tie the opacity directly to the AI's confidence. 
+        alpha_channel = best_prob_map * 0.85 
+        
+        # Apply a hard cutoff at 10% certainty to keep the background clean
+        color_overlay[..., 3] = np.where(best_prob_map > 0.10, alpha_channel, 0)
+        
+        ax.imshow(color_overlay)
+        # ---------------------------------------------
+
+        # Bounding Box Math
+        cx, cy = row['center_x'], row['center_y']
+        w, h = row['box_width'], row['box_height']
+        xmin = cx - (w / 2)
+        ymin = cy - (h / 2)
+
+        rect = patches.Rectangle(
+            (xmin, ymin), w, h, 
+            linewidth=3, edgecolor='lime', facecolor='none'
+        )
+        ax.add_patch(rect)
+
+        label_text = (
+            f"{row['object_type']} ({row['track_id']}) {title_tag}\n"
+            f"Camera: {cam}\n"
+            f"Image TS: {img_time}\n"
+            f"Prompt: '{prompt_text}'\n"
+            f"Conf: {score:.2f}"
+        )
+        
+        ax.text(
+            xmin, ymin - 10, label_text, 
+            color='lime', fontsize=11, fontweight='bold',
+            bbox=dict(facecolor='black', alpha=0.8, edgecolor='none', pad=3)
+        )
+
+        # ---> DRAW THE COLORBAR LEGEND <---
+        norm = mcolors.Normalize(vmin=0.0, vmax=1.0)
+        mappable = cm.ScalarMappable(norm=norm, cmap='inferno')
+        
+        cbar = fig.colorbar(mappable, ax=ax, fraction=0.03, pad=0.04)
+        cbar.set_label('SAM 3.1 Pixel Confidence', color='white', fontsize=12, fontweight='bold', labelpad=15)
+        
+        cbar.ax.yaxis.set_tick_params(color='white', labelcolor='white')
+        cbar.outline.set_edgecolor('white')
+        # ----------------------------------
+
+        # Make the background of the figure dark to match the dark theme
+        fig.patch.set_facecolor('#1e1e1e')
+        
+        plt.axis('off')
+        plt.tight_layout()
+        plt.show()

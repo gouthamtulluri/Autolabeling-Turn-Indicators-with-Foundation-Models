@@ -14,8 +14,16 @@ import matplotlib.patches as patches
 # ==========================================
 # 1. SAM 3.1 MASK GENERATION
 # ==========================================
-def generate_sam3_masks(image, text_prompt, processor, model, device, conf_threshold=0.15, mask_threshold=0.5):
-    """Generates masks with tunable confidence and boundary strictness."""
+def generate_sam3_masks(image_path, text_prompt, processor, model, device, conf_threshold=0.15, mask_threshold=0.5):
+    """Generates masks with tunable confidence and boundary strictness. Handles both file paths and PIL Images."""
+    
+    # ---> THE FIX: Safely handle both string paths and raw PIL images <---
+    if isinstance(image_path, str):
+        image = Image.open(image_path).convert("RGB")
+    else:
+        # If it's already a PIL Image (like from our undistortion pipeline), just convert it
+        image = image_path.convert("RGB")
+        
     orig_w, orig_h = image.size
 
     inputs = processor(images=image, text=text_prompt, return_tensors="pt").to(device)
@@ -34,11 +42,14 @@ def generate_sam3_masks(image, text_prompt, processor, model, device, conf_thres
     return results["masks"].cpu().numpy(), results["scores"].cpu().numpy()
 
 # ==========================================
-# 2. MATH & ASSOCIATION
+# 2. MATH & ASSOCIATION (OPTIMIZED DISK CACHING)
 # ==========================================
-def associate_masks_to_boxes(df_2d_boxes, masks, scores, containment_threshold=0.50, min_mask_area=20):
-    """Associates masks to boxes with tunable containment and area filters."""
+def associate_masks_to_boxes(df_2d_boxes, masks, scores, containment_threshold=0.50, min_mask_area=20, mask_save_dir="runs/sam3_masks"):
+    """Associates masks to boxes and SAVES the winning mask array to disk to prevent RAM leaks."""
     association_results = []
+    
+    # Ensure our caching directory exists before we start writing to it
+    os.makedirs(mask_save_dir, exist_ok=True)
 
     for index, row in df_2d_boxes.iterrows():
         cx, cy, w, h = row['center_x'], row['center_y'], row['box_width'], row['box_height']
@@ -46,6 +57,7 @@ def associate_masks_to_boxes(df_2d_boxes, masks, scores, containment_threshold=0
         xmax, ymax = int(cx + (w / 2)), int(cy + (h / 2))
 
         best_probability = 0.0
+        best_mask = None 
 
         for mask, score in zip(masks, scores):
             total_mask_pixels = np.sum(mask > 0)
@@ -68,14 +80,26 @@ def associate_masks_to_boxes(df_2d_boxes, masks, scores, containment_threshold=0
                 prob = containment_ratio * score
                 if prob > best_probability:
                     best_probability = prob
+                    best_mask = mask 
 
         if best_probability > 0:
+            cam = row['camera']
+            ts = int(row['timestamp'])
+            track_id = int(row['track_id'])
+            
+            # --- CACHE TO DISK ---
+            mask_filename = f"mask_{cam}_{ts}_{track_id}.npy"
+            mask_filepath = os.path.join(mask_save_dir, mask_filename)
+            np.save(mask_filepath, best_mask)
+            # ---------------------
+
             association_results.append({
-                'camera': row['camera'],
-                'track_id': int(row['track_id']),
-                'timestamp': int(row['timestamp']),
+                'camera': cam,
+                'track_id': track_id,
+                'timestamp': ts,
                 'object_type': row['object_type'],
-                'sam_confidence': round(best_probability, 4)
+                'sam_confidence': round(best_probability, 4),
+                'mask_path': mask_filepath  # <--- Only saving the tiny text string!
             })
 
     return pd.DataFrame(association_results)
@@ -84,7 +108,7 @@ def associate_masks_to_boxes(df_2d_boxes, masks, scores, containment_threshold=0
 # ==========================================
 def process_all_valid_images_with_sam(
     camera_dataframes, 
-    sync_table, 
+    sync_table,     
     calib_data,
     data_root, 
     processor, 
@@ -97,36 +121,47 @@ def process_all_valid_images_with_sam(
     min_mask_area=20              
 ):
     print("="*60)
-    print(f"🚀 STARTING FULL 360° SAM 3.1 INFERENCE")
+    print(f"🚀 STARTING FULL 360° SAM 3.1 INFERENCE (CAR & VAN ONLY)")
     print(f"🎯 Prompt: '{prompt}'")
     print("="*60)
 
-    # --- STEP A: Process Dictionary into Master DataFrame ---
+    # --- STEP A: Process Dictionary into Master DataFrame & Filter Classes ---
     if isinstance(camera_dataframes, dict):
-        # Only collect dataframes that actually have bounding boxes
         valid_dfs = []
         for cam, df in camera_dataframes.items():
             if not df.empty:
-                if 'camera' not in df.columns:
-                    df['camera'] = cam
-                valid_dfs.append(df)
+                # ---> CRITICAL CHANGE: Only keep relevant automotive classes
+                df_filtered = df[df['object_type'].isin(['Car', 'Van'])].copy()
+                
+                if not df_filtered.empty:
+                    if 'camera' not in df_filtered.columns:
+                        df_filtered['camera'] = cam
+                    valid_dfs.append(df_filtered)
         
-        # If no cameras saw any cars, safely exit!
+        # If no cameras saw any cars or vans, safely exit!
         if not valid_dfs:
-            print("⚠️ No bounding boxes found in any camera. Exiting pipeline.")
+            print("⚠️ No target vehicle boxes (Car/Van) found in any camera. Exiting pipeline.")
             return pd.DataFrame()
             
         df_2d_boxes = pd.concat(valid_dfs, ignore_index=True)
     else:
         df_2d_boxes = camera_dataframes.copy()
+        if not df_2d_boxes.empty and 'object_type' in df_2d_boxes.columns:
+            df_2d_boxes = df_2d_boxes[df_2d_boxes['object_type'].isin(['Car', 'Van'])]
 
     # Second safety net
     if df_2d_boxes.empty:
-        print("⚠️ Master DataFrame is empty. Exiting pipeline.")
+        print("⚠️ Master DataFrame is empty after Car/Van filtering. Exiting pipeline.")
         return pd.DataFrame()
 
+    # Align naming schema mapping
     if 'x' in df_2d_boxes.columns and 'center_x' not in df_2d_boxes.columns:
-        df_2d_boxes = df_2d_boxes.rename(columns={'x': 'center_x', 'y': 'center_y', 'width': 'box_width', 'length': 'box_height'})
+        df_2d_boxes = df_2d_boxes.rename(columns={
+            'x': 'center_x', 
+            'y': 'center_y', 
+            'width': 'box_width', 
+            'length': 'box_height'
+        })
 
     # --- STEP B: Inline Native Time-Sync ---
     def get_image_timestamp(row):
@@ -150,6 +185,8 @@ def process_all_valid_images_with_sam(
 
     # --- STEP C: SAM Execution ---
     all_associations = []
+    
+    # This unique images index is now guaranteed to only contain frames with a Car or Van!
     unique_images = df_2d_boxes[['camera', 'timestamp', 'image_associated_timestamp']].drop_duplicates()
     
     for index, row in tqdm(unique_images.iterrows(), total=len(unique_images), desc="Processing Images"):
@@ -162,24 +199,27 @@ def process_all_valid_images_with_sam(
         if not os.path.exists(image_path): 
             continue 
 
-        # --- NEW UNDISTORTION LOGIC ---
-        # 1. Load via OpenCV (matches native dataset pipeline)
+        # --- NATIVE UNDISTORTION LOGIC ---
         raw_img = cv2.imread(image_path)
+        if raw_img is None:
+            continue
         img_rgb = cv2.cvtColor(raw_img, cv2.COLOR_BGR2RGB)
         
-        # 2. Flatten the fisheye curvature
+        # Flatten peripheral fisheye lens distortion
         undistort_function = calib_data['cameras'][cam]['undistort_function']
         flat_img = undistort_function(img_rgb)
         
-        # 3. Convert flat numpy array back to PIL Image for SAM3
+        # Convert flat numpy array back to PIL Image for the foundation model
         pil_image = Image.fromarray(flat_img)
-        # ------------------------------
 
-        # Pass the pre-processed pil_image instead of the image_path
+        # Run inference via the isolated PIL memory object
         masks, scores = generate_sam3_masks(
-            image=pil_image,  # <--- CHANGED HERE
-            text_prompt=prompt, processor=processor, 
-            model=model, device=device, conf_threshold=sam_conf_threshold, 
+            image_path=pil_image,  # Re-routed to the undistorted PIL instance
+            text_prompt=prompt, 
+            processor=processor, 
+            model=model, 
+            device=device, 
+            conf_threshold=sam_conf_threshold, 
             mask_threshold=sam_mask_threshold
         )
 
@@ -187,8 +227,11 @@ def process_all_valid_images_with_sam(
 
         if len(masks) > 0:
             df_verified = associate_masks_to_boxes(
-                df_2d_boxes=df_cars_in_image, masks=masks, scores=scores,
-                containment_threshold=containment_threshold, min_mask_area=min_mask_area
+                df_2d_boxes=df_cars_in_image, 
+                masks=masks, 
+                scores=scores,
+                containment_threshold=containment_threshold, 
+                min_mask_area=min_mask_area
             )
             
             if not df_verified.empty:
