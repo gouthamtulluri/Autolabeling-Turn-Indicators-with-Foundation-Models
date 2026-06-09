@@ -15,40 +15,41 @@ import matplotlib.patches as patches
 # 1. SAM 3.1 MASK GENERATION
 # ==========================================
 def generate_sam3_masks(image_path, text_prompt, processor, model, device, conf_threshold=0.15, mask_threshold=0.5):
-    """Generates masks with tunable confidence and boundary strictness. Handles both file paths and PIL Images."""
-    
-    # ---> THE FIX: Safely handle both string paths and raw PIL images <---
-    if isinstance(image_path, str):
-        image = Image.open(image_path).convert("RGB")
-    else:
-        # If it's already a PIL Image (like from our undistortion pipeline), just convert it
-        image = image_path.convert("RGB")
-        
-    orig_w, orig_h = image.size
+    """Generates masks with tunable confidence and boundary strictness. Handles both file paths and PIL Images."""
+    
+    # ---> THE FIX: Safely handle both string paths and raw PIL images <---
+    if isinstance(image_path, str):
+        image = Image.open(image_path).convert("RGB")
+    else:
+        # If it's already a PIL Image (like from our undistortion pipeline), just convert it
+        image = image_path.convert("RGB")
+        
+    orig_w, orig_h = image.size
 
-    inputs = processor(images=image, text=text_prompt, return_tensors="pt").to(device)
-    inputs = {k: v.to(torch.float16) if v.dtype == torch.float32 else v for k, v in inputs.items()}
+    inputs = processor(images=image, text=text_prompt, return_tensors="pt").to(device)
+    inputs = {k: v.to(torch.float16) if v.dtype == torch.float32 else v for k, v in inputs.items()}
 
-    with torch.no_grad():
-        outputs = model(**inputs)
+    with torch.no_grad():
+        outputs = model(**inputs)
 
-    results = processor.post_process_instance_segmentation(
-        outputs, 
-        threshold=conf_threshold, 
-        mask_threshold=mask_threshold,
-        target_sizes=[(orig_h, orig_w)]
-    )[0]
+    results = processor.post_process_instance_segmentation(
+        outputs, 
+        threshold=conf_threshold, 
+        mask_threshold=mask_threshold,
+        target_sizes=[(orig_h, orig_w)]
+    )[0]
 
-    return results["masks"].cpu().numpy(), results["scores"].cpu().numpy()
-
+    return results["masks"].cpu().numpy(), results["scores"].cpu().numpy()
 # ==========================================
 # 2. MATH & ASSOCIATION (OPTIMIZED DISK CACHING)
 # ==========================================
 def associate_masks_to_boxes(df_2d_boxes, masks, scores, containment_threshold=0.50, min_mask_area=20, mask_save_dir="runs/sam3_masks"):
-    """Associates masks to boxes and SAVES the winning mask array to disk to prevent RAM leaks."""
+    """
+    Associates masks to boxes. If multiple valid masks exist for one box, 
+    it saves EACH mask as a separate file and creates MULTIPLE rows in the DataFrame.
+    """
     association_results = []
     
-    # Ensure our caching directory exists before we start writing to it
     os.makedirs(mask_save_dir, exist_ok=True)
 
     for index, row in df_2d_boxes.iterrows():
@@ -56,8 +57,12 @@ def associate_masks_to_boxes(df_2d_boxes, masks, scores, containment_threshold=0
         xmin, ymin = int(cx - (w / 2)), int(cy - (h / 2))
         xmax, ymax = int(cx + (w / 2)), int(cy + (h / 2))
 
-        best_probability = 0.0
-        best_mask = None 
+        cam = row['camera']
+        ts = int(row['timestamp'])
+        track_id = int(row['track_id'])
+
+        # ---> NEW: A counter to give multiple masks unique file names <---
+        valid_mask_counter = 0 
 
         for mask, score in zip(masks, scores):
             total_mask_pixels = np.sum(mask > 0)
@@ -76,35 +81,32 @@ def associate_masks_to_boxes(df_2d_boxes, masks, scores, containment_threshold=0
 
             containment_ratio = pixels_in_box / total_mask_pixels
 
+            # If this specific mask passes the math check, save it as its own row!
             if containment_ratio >= containment_threshold:
                 prob = containment_ratio * score
-                if prob > best_probability:
-                    best_probability = prob
-                    best_mask = mask 
+                
+                # --- CACHE INDIVIDUAL MASK TO DISK ---
+                # Notice we append '_part{N}' to ensure they don't overwrite each other
+                mask_filename = f"mask_{cam}_{ts}_{track_id}_part{valid_mask_counter}.npy"
+                mask_filepath = os.path.join(mask_save_dir, mask_filename)
+                np.save(mask_filepath, mask)
+                # -------------------------------------
 
-        if best_probability > 0:
-            cam = row['camera']
-            ts = int(row['timestamp'])
-            track_id = int(row['track_id'])
-            
-            # --- CACHE TO DISK ---
-            mask_filename = f"mask_{cam}_{ts}_{track_id}.npy"
-            mask_filepath = os.path.join(mask_save_dir, mask_filename)
-            np.save(mask_filepath, best_mask)
-            # ---------------------
-
-            association_results.append({
-                'camera': cam,
-                'track_id': track_id,
-                'timestamp': ts,
-                'object_type': row['object_type'],
-                'sam_confidence': round(best_probability, 4),
-                'mask_path': mask_filepath  # <--- Only saving the tiny text string!
-            })
+                association_results.append({
+                    'camera': cam,
+                    'track_id': track_id,
+                    'timestamp': ts,
+                    'object_type': row['object_type'],
+                    'sam_confidence': round(prob, 4), # Save this specific mask's confidence
+                    'mask_path': mask_filepath
+                })
+                
+                # Increment the counter in case there is another valid mask for this exact box
+                valid_mask_counter += 1
 
     return pd.DataFrame(association_results)
 # ==========================================
-# 3. THE PIPELINE ENGINE (UPDATED)
+# 3. THE PIPELINE ENGINE
 # ==========================================
 def process_all_valid_images_with_sam(
     camera_dataframes, 
