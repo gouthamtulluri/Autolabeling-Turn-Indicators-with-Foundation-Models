@@ -15,31 +15,33 @@ import matplotlib.patches as patches
 # 1. SAM 3.1 MASK GENERATION
 # ==========================================
 def generate_sam3_masks(image_path, text_prompt, processor, model, device, conf_threshold=0.15, mask_threshold=0.5):
-    """Generates masks with tunable confidence and boundary strictness. Handles both file paths and PIL Images."""
-    
-    # ---> THE FIX: Safely handle both string paths and raw PIL images <---
-    if isinstance(image_path, str):
-        image = Image.open(image_path).convert("RGB")
-    else:
-        # If it's already a PIL Image (like from our undistortion pipeline), just convert it
-        image = image_path.convert("RGB")
-        
-    orig_w, orig_h = image.size
+    """Generates masks with tunable confidence and boundary strictness. Handles both file paths and PIL Images."""
 
-    inputs = processor(images=image, text=text_prompt, return_tensors="pt").to(device)
-    inputs = {k: v.to(torch.float16) if v.dtype == torch.float32 else v for k, v in inputs.items()}
+    # ---> THE FIX: Safely handle both string paths and raw PIL images <---
+    if isinstance(image_path, str):
+        image = Image.open(image_path).convert("RGB")
+    else:
+        # If it's already a PIL Image (like from our undistortion pipeline), just convert it
+        image = image_path.convert("RGB")
 
-    with torch.no_grad():
-        outputs = model(**inputs)
+    orig_w, orig_h = image.size
 
-    results = processor.post_process_instance_segmentation(
-        outputs, 
-        threshold=conf_threshold, 
-        mask_threshold=mask_threshold,
-        target_sizes=[(orig_h, orig_w)]
-    )[0]
+    inputs = processor(images=image, text=text_prompt, return_tensors="pt").to(device)
+    inputs = {k: v.to(torch.float16) if v.dtype == torch.float32 else v for k, v in inputs.items()}
 
-    return results["masks"].cpu().numpy(), results["scores"].cpu().numpy()
+    with torch.no_grad():
+        outputs = model(**inputs)
+
+    results = processor.post_process_instance_segmentation(
+        outputs,
+        threshold=conf_threshold,
+        mask_threshold=mask_threshold,
+        target_sizes=[(orig_h, orig_w)]
+    )[0]
+
+    return results["masks"].cpu().numpy(), results["scores"].cpu().numpy()
+
+
 # ==========================================
 # 2. MATH & ASSOCIATION (OPTIMIZED DISK CACHING)
 # ==========================================
