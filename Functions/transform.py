@@ -114,10 +114,11 @@ def extract_2d_boxes_from_annotations(annotations: list, vTl: np.ndarray, cTv: n
 
     return extracted_boxes
 
+
 def generate_camera_transform(target_camera, sync_table, calib_data, annots_time_wise):
     """
     Extracts 3D annotations and projects them into the 2D Pinhole (undistorted) 
-    camera space, returning a formatted Pandas DataFrame.
+    camera space, returning a formatted Pandas DataFrame with both master and camera timestamps.
     """
     df_rows = []
     cam_calib = calib_data['cameras'][target_camera]
@@ -128,10 +129,19 @@ def generate_camera_transform(target_camera, sync_table, calib_data, annots_time
     K_undistorted = cam_calib['K_undistortion']
     D_none = None 
 
-    for ts in sync_table['timestamp_nanoseconds']:
+    # ---> CHANGED: Added enumerate() to get the row index (ts_idx) instantly
+    for ts_idx, ts in enumerate(sync_table['timestamp_nanoseconds']):
         if ts is None or ts not in annots_time_wise:
             continue
             
+        # ---> NEW: Extract the actual camera timestamp using the sync table index
+        try:
+            cam_data = sync_table[target_camera][ts_idx]
+            # Handles both flat lists and nested lists (like sync_table[cam][idx][0])
+            camera_ts = int(cam_data[0]) if isinstance(cam_data, (list, tuple)) else int(cam_data)
+        except (IndexError, KeyError):
+            continue  # Skip if the sync table is missing data for this frame
+
         annotations_in_frame = annots_time_wise[ts]
         
         # Run the math using the Pinhole model
@@ -144,13 +154,18 @@ def generate_camera_transform(target_camera, sync_table, calib_data, annots_time
         )
         
         for box in frame_boxes:
-            box['timestamp'] = ts
+            box['timestamp'] = ts                # The Universal/LiDAR Timestamp
+            box['camera_timestamp'] = camera_ts  # The Actual Camera Shutter Timestamp
             df_rows.append(box)
 
     df_camera_boxes = pd.DataFrame(df_rows)
     
     if not df_camera_boxes.empty:
-        df_camera_boxes = df_camera_boxes[['timestamp', 'track_id', 'object_type', 'x', 'y', 'width', 'length']]
+        # ---> CHANGED: Inserted 'camera_timestamp' as the 2nd column
+        df_camera_boxes = df_camera_boxes[[
+            'timestamp', 'camera_timestamp', 'track_id', 'object_type', 
+            'x', 'y', 'width', 'length'
+        ]]
         
         # Pre-compute absolute bounds for SAM3 / YOLO prompts
         df_camera_boxes['x_min'] = (df_camera_boxes['x'] - (df_camera_boxes['width'] / 2.0)).round().astype(int)
@@ -159,6 +174,8 @@ def generate_camera_transform(target_camera, sync_table, calib_data, annots_time
         df_camera_boxes['y_max'] = (df_camera_boxes['y'] + (df_camera_boxes['length'] / 2.0)).round().astype(int)
         
     return df_camera_boxes
+
+
 
 def apply_bounding_box_padding(camera_dataframes_dict, padding_factor=0.10, img_w=1920, img_h=1080):
     """
