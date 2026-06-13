@@ -233,7 +233,13 @@ def visualize_successful_detections(df_results, camera_dataframes, sync_table, d
 
         # ---> NEW: READ THE MASK FROM DISK ON THE FLY <---
         if 'mask_path' in row and pd.notna(row['mask_path']) and os.path.exists(row['mask_path']):
-            mask_array = np.load(row['mask_path'])
+            # Check if we are loading a compressed .npz archive or an old .npy file
+            if str(row['mask_path']).endswith('.npz'):
+                # Extract the specific array named 'mask' out of the zip archive
+                mask_array = np.load(row['mask_path'])['mask']
+            else:
+                # Fallback for older, uncompressed files
+                mask_array = np.load(row['mask_path'])
             # Create glowing Cyan overlay (R=0, G=1, B=1) at 55% opacity
             color_overlay = np.zeros((mask_array.shape[0], mask_array.shape[1], 4))
             color_overlay[mask_array > 0] = [0, 1, 1, 0.55] 
@@ -505,12 +511,21 @@ def visualize_true_logit_heatmaps(
         if probabilities.ndim == 2:
             probabilities = np.expand_dims(probabilities, axis=0)
 
-        # Find the specific logit map that matches our saved binary mask
+        # Find the specific logit map that matches our saved binary mask            
         best_prob_map = None
         if 'mask_path' in row and pd.notna(row['mask_path']) and os.path.exists(row['mask_path']):
-            saved_binary_mask = np.load(row['mask_path']).astype(bool)
-            best_iou = 0
             
+            # --- NEW .npz SAFE LOADING CODE ---
+            mask_path_str = str(row['mask_path'])
+            if mask_path_str.endswith('.npz'):
+                # Extract the 'mask' array first, THEN cast to boolean
+                saved_binary_mask = np.load(mask_path_str)['mask'].astype(bool)
+            else:
+                # Fallback for old uncompressed files
+                saved_binary_mask = np.load(mask_path_str).astype(bool)
+            # ----------------------------------
+            
+            best_iou = 0
             for prob_map in probabilities:
                 temp_binary = prob_map > 0.5 
                 intersection = np.logical_and(saved_binary_mask, temp_binary).sum()

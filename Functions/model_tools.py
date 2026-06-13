@@ -89,9 +89,10 @@ def associate_masks_to_boxes(df_2d_boxes, masks, scores, containment_threshold=0
                 
                 # --- CACHE INDIVIDUAL MASK TO DISK ---
                 # Notice we append '_part{N}' to ensure they don't overwrite each other
-                mask_filename = f"mask_{cam}_{ts}_{track_id}_part{valid_mask_counter}.npy"
+                mask_filename = f"mask_{cam}_{ts}_{track_id}_part{valid_mask_counter}.npz"
+                # Save as a compressed .npz archive
                 mask_filepath = os.path.join(mask_save_dir, mask_filename)
-                np.save(mask_filepath, mask)
+                np.savez_compressed(mask_filepath, mask=mask)      # <--- Use savez_compressed
                 # -------------------------------------
 
                 association_results.append({
