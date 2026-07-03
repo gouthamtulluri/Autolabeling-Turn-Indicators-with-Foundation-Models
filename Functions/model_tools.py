@@ -6,41 +6,68 @@ from tqdm import tqdm
 import cv2
 import matplotlib.pyplot as plt
 import torch
-import torchvision # Added for custom NMS (IOU filtering)
+import torchvision
 from PIL import Image
 from transformers import Sam3Processor, Sam3Model
 import matplotlib.patches as patches
+import gc
 
 # ==========================================
-# 1. SAM 3.1 MASK GENERATION
+# 1. SAM 3.1 MASK GENERATION (UPDATED WITH EXCLUSIONS)
 # ==========================================
-def generate_sam3_masks(image_path, text_prompt, processor, model, device, conf_threshold=0.15, mask_threshold=0.5):
-    """Generates masks with tunable confidence and boundary strictness. Handles both file paths and PIL Images."""
+def generate_sam3_masks(image_path, text_prompt, processor, model, device, exclude_prompt=None, conf_threshold=0.15, mask_threshold=0.5):
+    """Generates masks with tunable confidence and negative prompting via Boolean subtraction."""
 
-    # ---> THE FIX: Safely handle both string paths and raw PIL images <---
     if isinstance(image_path, str):
         image = Image.open(image_path).convert("RGB")
     else:
-        # If it's already a PIL Image (like from our undistortion pipeline), just convert it
         image = image_path.convert("RGB")
 
     orig_w, orig_h = image.size
 
-    inputs = processor(images=image, text=text_prompt, return_tensors="pt").to(device)
-    inputs = {k: v.to(torch.float16) if v.dtype == torch.float32 else v for k, v in inputs.items()}
+    # --- HELPER: RUN INFERENCE ---
+    def _run_inference(prompt_string):
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
-    with torch.no_grad():
-        outputs = model(**inputs)
+        inputs = processor(images=image, text=prompt_string, return_tensors="pt")
+        inputs = {k: v.to(torch.float16) if v.dtype == torch.float32 else v for k, v in inputs.items()}
+        inputs = {k: v.to(device) for k, v in inputs.items()}
 
-    results = processor.post_process_instance_segmentation(
-        outputs,
-        threshold=conf_threshold,
-        mask_threshold=mask_threshold,
-        target_sizes=[(orig_h, orig_w)]
-    )[0]
+        with torch.no_grad():
+            device_type = "cuda" if "cuda" in str(device) else "cpu"
+            with torch.amp.autocast(device_type=device_type, dtype=torch.float16):
+                outputs = model(**inputs)
 
-    return results["masks"].cpu().numpy(), results["scores"].cpu().numpy()
+        results = processor.post_process_instance_segmentation(
+            outputs,
+            threshold=conf_threshold,
+            mask_threshold=mask_threshold,
+            target_sizes=[(orig_h, orig_w)]
+        )[0]
 
+        return results["masks"].cpu().numpy(), results["scores"].cpu().numpy()
+
+    # 1. Target Masks
+    target_masks, target_scores = _run_inference(text_prompt)
+    
+    if len(target_masks) == 0:
+        return target_masks, target_scores
+
+    # 2. Exclusion Subtraction (The Negative Prompt Logic)
+    if exclude_prompt is not None:
+        exclude_masks, _ = _run_inference(exclude_prompt)
+        
+        if len(exclude_masks) > 0:
+            forbidden_zone = np.any(exclude_masks, axis=0)
+            target_masks = target_masks & ~forbidden_zone
+            
+            valid_indices = [i for i, mask in enumerate(target_masks) if np.sum(mask > 0) > 10]
+            target_masks = target_masks[valid_indices]
+            target_scores = target_scores[valid_indices]
+
+    return target_masks, target_scores
 
 # ==========================================
 # 2. MATH & ASSOCIATION (OPTIMIZED DISK CACHING)
@@ -63,7 +90,6 @@ def associate_masks_to_boxes(df_2d_boxes, masks, scores, containment_threshold=0
         ts = int(row['timestamp'])
         track_id = int(row['track_id'])
 
-        # ---> NEW: A counter to give multiple masks unique file names <---
         valid_mask_counter = 0 
 
         for mask, score in zip(masks, scores):
@@ -83,31 +109,26 @@ def associate_masks_to_boxes(df_2d_boxes, masks, scores, containment_threshold=0
 
             containment_ratio = pixels_in_box / total_mask_pixels
 
-            # If this specific mask passes the math check, save it as its own row!
             if containment_ratio >= containment_threshold:
                 prob = containment_ratio * score
                 
-                # --- CACHE INDIVIDUAL MASK TO DISK ---
-                # Notice we append '_part{N}' to ensure they don't overwrite each other
                 mask_filename = f"mask_{cam}_{ts}_{track_id}_part{valid_mask_counter}.npz"
-                # Save as a compressed .npz archive
                 mask_filepath = os.path.join(mask_save_dir, mask_filename)
-                np.savez_compressed(mask_filepath, mask=mask)      # <--- Use savez_compressed
-                # -------------------------------------
+                np.savez_compressed(mask_filepath, mask=mask)
 
                 association_results.append({
                     'camera': cam,
                     'track_id': track_id,
                     'timestamp': ts,
                     'object_type': row['object_type'],
-                    'sam_confidence': round(prob, 4), # Save this specific mask's confidence
+                    'sam_confidence': round(prob, 4),
                     'mask_path': mask_filepath
                 })
                 
-                # Increment the counter in case there is another valid mask for this exact box
                 valid_mask_counter += 1
 
     return pd.DataFrame(association_results)
+
 # ==========================================
 # 3. THE PIPELINE ENGINE
 # ==========================================
@@ -120,6 +141,7 @@ def process_all_valid_images_with_sam(
     model, 
     device, 
     prompt="orange turn signal .",
+    exclude_prompt=None,          # <--- ADDED TO ENGINE SIGNATURE
     sam_conf_threshold=0.15,      
     sam_mask_threshold=0.50,      
     containment_threshold=0.50,   
@@ -127,7 +149,9 @@ def process_all_valid_images_with_sam(
 ):
     print("="*60)
     print(f"🚀 STARTING FULL 360° SAM 3.1 INFERENCE (CAR & VAN ONLY)")
-    print(f"🎯 Prompt: '{prompt}'")
+    print(f"🎯 Target Prompt: '{prompt}'")
+    if exclude_prompt:            # <--- ADDED TERMINAL LOGGING
+        print(f"🚫 Exclude Prompt: '{exclude_prompt}'")
     print("="*60)
 
     # --- STEP A: Process Dictionary into Master DataFrame & Filter Classes ---
@@ -135,15 +159,13 @@ def process_all_valid_images_with_sam(
         valid_dfs = []
         for cam, df in camera_dataframes.items():
             if not df.empty:
-                # ---> CRITICAL CHANGE: Only keep relevant automotive classes
-                df_filtered = df[df['object_type'].isin(['Car', 'Van'])].copy()
+                df_filtered = df[df['object_type'].isin(['Car', 'Van', 'Truck', 'Bus', 'Trailer'])].copy()
                 
                 if not df_filtered.empty:
                     if 'camera' not in df_filtered.columns:
                         df_filtered['camera'] = cam
                     valid_dfs.append(df_filtered)
         
-        # If no cameras saw any cars or vans, safely exit!
         if not valid_dfs:
             print("⚠️ No target vehicle boxes (Car/Van) found in any camera. Exiting pipeline.")
             return pd.DataFrame()
@@ -154,12 +176,10 @@ def process_all_valid_images_with_sam(
         if not df_2d_boxes.empty and 'object_type' in df_2d_boxes.columns:
             df_2d_boxes = df_2d_boxes[df_2d_boxes['object_type'].isin(['Car', 'Van'])]
 
-    # Second safety net
     if df_2d_boxes.empty:
         print("⚠️ Master DataFrame is empty after Car/Van filtering. Exiting pipeline.")
         return pd.DataFrame()
 
-    # Align naming schema mapping
     if 'x' in df_2d_boxes.columns and 'center_x' not in df_2d_boxes.columns:
         df_2d_boxes = df_2d_boxes.rename(columns={
             'x': 'center_x', 
@@ -176,7 +196,6 @@ def process_all_valid_images_with_sam(
         except (ValueError, IndexError, KeyError):
             return None
 
-    # Explicitly create the column first to prevent the Pandas empty-apply bug
     df_2d_boxes['image_associated_timestamp'] = None 
     df_2d_boxes['image_associated_timestamp'] = df_2d_boxes.apply(get_image_timestamp, axis=1)
     
@@ -191,7 +210,6 @@ def process_all_valid_images_with_sam(
     # --- STEP C: SAM Execution ---
     all_associations = []
     
-    # This unique images index is now guaranteed to only contain frames with a Car or Van!
     unique_images = df_2d_boxes[['camera', 'timestamp', 'image_associated_timestamp']].drop_duplicates()
     
     for index, row in tqdm(unique_images.iterrows(), total=len(unique_images), desc="Processing Images"):
@@ -204,23 +222,20 @@ def process_all_valid_images_with_sam(
         if not os.path.exists(image_path): 
             continue 
 
-        # --- NATIVE UNDISTORTION LOGIC ---
         raw_img = cv2.imread(image_path)
         if raw_img is None:
             continue
         img_rgb = cv2.cvtColor(raw_img, cv2.COLOR_BGR2RGB)
         
-        # Flatten peripheral fisheye lens distortion
         undistort_function = calib_data['cameras'][cam]['undistort_function']
         flat_img = undistort_function(img_rgb)
         
-        # Convert flat numpy array back to PIL Image for the foundation model
         pil_image = Image.fromarray(flat_img)
 
-        # Run inference via the isolated PIL memory object
         masks, scores = generate_sam3_masks(
-            image_path=pil_image,  # Re-routed to the undistorted PIL instance
+            image_path=pil_image, 
             text_prompt=prompt, 
+            exclude_prompt=exclude_prompt,   # <--- PIPED IT DOWN TO THE INFERENCE FUNCTION
             processor=processor, 
             model=model, 
             device=device, 

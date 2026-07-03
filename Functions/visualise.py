@@ -496,8 +496,10 @@ def visualize_true_logit_heatmaps(
         inputs = {k: v.to(torch.float16) if v.dtype == torch.float32 else v for k, v in inputs.items()}
 
         with torch.no_grad():
-            outputs = model(**inputs)
-
+        # Safely auto-cast the model to match the float16 inputs
+            device_type = "cuda" if "cuda" in str(device) else "cpu"
+            with torch.amp.autocast(device_type=device_type, dtype=torch.float16):
+                outputs = model(**inputs)
         # Safely reshape raw logits
         logits = outputs.pred_masks
         logits = logits.view(-1, 1, logits.shape[-2], logits.shape[-1])
