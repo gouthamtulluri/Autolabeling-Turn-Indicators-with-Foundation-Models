@@ -138,10 +138,18 @@ def generate_camera_transform(target_camera, sync_table, calib_data, annots_time
         try:
             cam_data = sync_table[target_camera][ts_idx]
             # Handles both flat lists and nested lists (like sync_table[cam][idx][0])
-            camera_ts = int(cam_data[0]) if isinstance(cam_data, (list, tuple)) else int(cam_data)
+            # 1. Safely extract the raw value whether it's a list or a string
+            raw_val = cam_data[0] if isinstance(cam_data, (list, tuple)) else cam_data
+        
+            # 2. Check for empty strings or None (The dropped frame failsafe)
+            if not raw_val or str(raw_val).strip() == '':
+                continue 
+            
+            # 3. Only convert to integer once we know we have actual data
+            camera_ts = int(raw_val)
         except (IndexError, KeyError):
             continue  # Skip if the sync table is missing data for this frame
-
+            
         annotations_in_frame = annots_time_wise[ts]
         
         # Run the math using the Pinhole model
