@@ -27,9 +27,9 @@ def generate_sam3_masks(image_path, text_prompt, processor, model, device, exclu
 
     # --- HELPER: RUN INFERENCE ---
     def _run_inference(prompt_string):
-        gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        #gc.collect()
+        #if torch.cuda.is_available():
+        #   torch.cuda.empty_cache()
 
         inputs = processor(images=image, text=prompt_string, return_tensors="pt")
         inputs = {k: v.to(torch.float16) if v.dtype == torch.float32 else v for k, v in inputs.items()}
@@ -68,6 +68,65 @@ def generate_sam3_masks(image_path, text_prompt, processor, model, device, exclu
             target_scores = target_scores[valid_indices]
 
     return target_masks, target_scores
+
+def generate_sam3_masks_loop(image_path, text_prompt, processor, model, device, exclude_prompt=None, conf_threshold=0.15, mask_threshold=0.5):
+    """Generates masks and extracts labels for front/rear classification."""
+
+    # ---> THE FIX: We must define 'image' before the helper function runs! <---
+    if isinstance(image_path, str):
+        image = Image.open(image_path).convert("RGB")
+    else:
+        image = image_path.convert("RGB")
+
+    orig_w, orig_h = image.size
+
+    # --- HELPER: RUN INFERENCE ---
+    def _run_inference(prompt_string):
+        import gc
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+        # Now 'image' perfectly exists for the processor!
+        inputs = processor(images=image, text=prompt_string, return_tensors="pt")
+        inputs = {k: v.to(torch.float16) if v.dtype == torch.float32 else v for k, v in inputs.items()}
+        inputs = {k: v.to(device) for k, v in inputs.items()}
+
+        with torch.no_grad():
+            device_type = "cuda" if "cuda" in str(device) else "cpu"
+            with torch.amp.autocast(device_type=device_type, dtype=torch.float16):
+                outputs = model(**inputs)
+
+        results = processor.post_process_instance_segmentation(
+            outputs,
+            threshold=conf_threshold,
+            mask_threshold=mask_threshold,
+            target_sizes=[(orig_h, orig_w)]
+        )[0]
+
+        # Extract "labels" to handle the front/rear inversion logic
+        return results["masks"].cpu().numpy(), results["scores"].cpu().numpy(), results["labels"].cpu().numpy()
+
+    # 1. Target Masks
+    target_masks, target_scores, target_labels = _run_inference(text_prompt)
+    
+    if len(target_masks) == 0:
+        return target_masks, target_scores, target_labels
+
+    # 2. Exclusion Subtraction (The Negative Prompt Logic)
+    if exclude_prompt is not None:
+        exclude_masks, _, _ = _run_inference(exclude_prompt)
+        
+        if len(exclude_masks) > 0:
+            forbidden_zone = np.any(exclude_masks, axis=0)
+            target_masks = target_masks & ~forbidden_zone
+            
+            valid_indices = [i for i, mask in enumerate(target_masks) if np.sum(mask > 0) > 10]
+            target_masks = target_masks[valid_indices]
+            target_scores = target_scores[valid_indices]
+            target_labels = target_labels[valid_indices] # Ensure labels stay synced!
+
+    return target_masks, target_scores, target_labels
 
 # ==========================================
 # 2. MATH & ASSOCIATION (OPTIMIZED DISK CACHING)
@@ -148,7 +207,7 @@ def process_all_valid_images_with_sam(
     min_mask_area=20              
 ):
     print("="*60)
-    print(f"🚀 STARTING FULL 360° SAM 3.1 INFERENCE (CAR & VAN ONLY)")
+    print(f"🚀 STARTING FULL 360° SAM 3.1 INFERENCE (CAR, VAN, BUS etc)")
     print(f"🎯 Target Prompt: '{prompt}'")
     if exclude_prompt:            # <--- ADDED TERMINAL LOGGING
         print(f"🚫 Exclude Prompt: '{exclude_prompt}'")
@@ -159,7 +218,7 @@ def process_all_valid_images_with_sam(
         valid_dfs = []
         for cam, df in camera_dataframes.items():
             if not df.empty:
-                df_filtered = df[df['object_type'].isin(['Car', 'Van', 'Truck', 'Bus', 'Trailer'])].copy()
+                df_filtered = df[df['object_type'].isin(['Car', 'Van', 'Truck', 'Bus', 'Trailer', 'E-Scooter', 'Motorcycle'])].copy()
                 
                 if not df_filtered.empty:
                     if 'camera' not in df_filtered.columns:
