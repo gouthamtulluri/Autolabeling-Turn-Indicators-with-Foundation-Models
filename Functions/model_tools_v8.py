@@ -1,5 +1,6 @@
 import os
 import math
+import itertools
 import numpy as np
 import pandas as pd
 import cv2
@@ -8,10 +9,10 @@ from PIL import Image
 from tqdm import tqdm
 
 # ==========================================
-# 1. OPTIMIZED SAM 3.1 INFERENCE ENGINE
+# 1. OPTIMIZED SAM 3.1 INFERENCE ENGINE (GPU TENSORS)
 # ==========================================
 def generate_sam3_masks(image_path, text_prompt, processor, model, device, exclude_prompt=None, conf_threshold=0.15, mask_threshold=0.5):
-    """Generates masks with tunable confidence and negative prompting, optimized for batched GPU execution."""
+    """Generates masks and returns them strictly as PyTorch GPU Tensors for downstream acceleration."""
     if isinstance(image_path, str):
         image = Image.open(image_path).convert("RGB")
     else:
@@ -19,23 +20,17 @@ def generate_sam3_masks(image_path, text_prompt, processor, model, device, exclu
 
     orig_w, orig_h = image.size
 
-    # 1. Batch the prompts to run the Vision Encoder ONLY ONCE
     prompts = [text_prompt]
     if exclude_prompt is not None:
         prompts.append(exclude_prompt)
 
-    # Prepare inputs
     inputs = processor(images=image, text=prompts, return_tensors="pt")
-    
-    # Single-pass dictionary cast to device and float16
     inputs = {k: v.to(device=device, dtype=torch.float16 if v.dtype == torch.float32 else None) for k, v in inputs.items()}
 
-    # 2. Use inference_mode instead of no_grad
     device_type = "cuda" if "cuda" in str(device) else "cpu"
     with torch.inference_mode(), torch.amp.autocast(device_type=device_type, dtype=torch.float16):
         outputs = model(**inputs)
 
-    # Post-process (returns a list of dictionaries, one for each prompt in the batch)
     results = processor.post_process_instance_segmentation(
         outputs,
         threshold=conf_threshold,
@@ -43,64 +38,65 @@ def generate_sam3_masks(image_path, text_prompt, processor, model, device, exclu
         target_sizes=[(orig_h, orig_w)] * len(prompts)
     )
 
-    # Extract target masks directly as GPU Tensors
+    # 🚨 HYBRID UPDATE: Keep masks and scores on the GPU
     target_masks = results[0]["masks"]
     target_scores = results[0]["scores"]
 
     if len(target_masks) == 0:
-        return target_masks.cpu().numpy(), target_scores.cpu().numpy()
+        return target_masks, target_scores
 
-    # 3. Perform Exclusion Math entirely on the GPU
     if exclude_prompt is not None and len(results) > 1:
         exclude_masks = results[1]["masks"]
-        
         if len(exclude_masks) > 0:
             forbidden_zone = torch.any(exclude_masks, dim=0)
             target_masks = target_masks & ~forbidden_zone
-            
             valid_mask = target_masks.sum(dim=(1, 2)) > 10
             target_masks = target_masks[valid_mask]
             target_scores = target_scores[valid_mask]
 
-    return target_masks.cpu().numpy(), target_scores.cpu().numpy()
+    # Return raw Tensors directly
+    return target_masks, target_scores
 
 
 # ==========================================
-# 2. 3D GEOMETRIC ASSOCIATION ENGINE
+# 2. 3D GEOMETRIC ASSOCIATION ENGINE (TENSOR MATH)
 # ==========================================
 def associate_masks_to_boxes(
     df_2d_boxes, 
-    masks, 
-    scores, 
-    amber_stats=None,    
-    color_stats=None,    
+    masks_tensor,        # 🚨 Input is now a GPU Tensor [N, H, W]
+    scores_tensor,       # 🚨 Input is now a GPU Tensor [N]
+    is_rear_flags,      
+    amber_stats,    
+    color_stats,    
     containment_threshold=0.50, 
     min_mask_area=20, 
-    mask_save_dir="runs/sam3_masks", 
-    save_masks=False,
-    is_rear=True,        
     num_generated=0,     
     num_valid=0          
 ):
-    """Resolves occlusions using 3D depth and dynamically scales bounding box areas using 3D Yaw."""
-    if save_masks:
-        os.makedirs(mask_save_dir, exist_ok=True)
-    
+    """Executes geometric intersections on the GPU, resolving ties by AI Confidence Score."""
     yaw_col = 'yaw_3d'            
-    min_ratio_parallel, max_ratio_parallel = 0.01, 0.30
+    min_ratio_parallel, max_ratio_parallel = 0.002, 0.30
     min_ratio_perp, max_ratio_perp = 0.001, 0.05
     side_cameras = ['left_camera', 'right_camera']
 
-    if amber_stats is None: amber_stats = [(0, 0)] * len(masks)
-    if color_stats is None: color_stats = [(0, 0, 0)] * len(masks)
-
     track_wins = {row['track_id']: [] for _, row in df_2d_boxes.iterrows()}
 
-    # A. Match masks to candidate boxes safely
-    for mask, score, a_stats, c_stats in zip(masks, scores, amber_stats, color_stats):
-        total_mask_pixels = np.sum(mask > 0)
+    # A. Match masks to candidate boxes safely (GPU Accelerated Overlaps)
+    for i in range(len(masks_tensor)):
+        mask = masks_tensor[i]                  
+        score = scores_tensor[i].item()         
+        is_rear = is_rear_flags[i]
+        a_stats = amber_stats[i]
+        c_stats = color_stats[i]
+        
+        total_mask_pixels = a_stats[0]
         if total_mask_pixels < min_mask_area:
             continue
+            
+        y_coords, x_coords = torch.where(mask > 0)
+        if len(x_coords) == 0: continue
+        mask_cx = x_coords.float().mean().item()
+        mask_cy = y_coords.float().mean().item()
             
         candidate_boxes = []
         for index, row in df_2d_boxes.iterrows():
@@ -113,20 +109,24 @@ def associate_masks_to_boxes(
             x1, x2 = max(0, xmin), min(mask.shape[1], xmax)
 
             mask_inside_box = mask[y1:y2, x1:x2]
-            pixels_in_box = np.sum(mask_inside_box > 0)
+            pixels_in_box = mask_inside_box.sum().item() 
+            
             if pixels_in_box == 0: continue
 
             containment_ratio = pixels_in_box / total_mask_pixels
             box_area = w * h
             area_ratio = total_mask_pixels / box_area if box_area > 0 else 0
 
-            # Dynamic Depth & Yaw Routing
+            # 🚨 THE FIX: Unified Ego-Coordinate System AND Restored true_depth
+            yaw = row[yaw_col] if yaw_col in row and not pd.isna(row[yaw_col]) else 0.0
             if cam in side_cameras:
                 true_depth = abs(row['x_3d']) if 'x_3d' in row and not pd.isna(row['x_3d']) else float('inf')
-                perp_factor = abs(math.sin(row.get(yaw_col, 0.0)))
+                skew_factor = math.sin(yaw)
             else:
                 true_depth = abs(row['y_3d']) if 'y_3d' in row and not pd.isna(row['y_3d']) else float('inf')
-                perp_factor = abs(math.cos(row.get(yaw_col, 0.0)))
+                skew_factor = math.cos(yaw)
+                
+            perp_factor = abs(skew_factor)
                 
             dynamic_min_ratio = min_ratio_parallel * (1 - perp_factor) + min_ratio_perp * perp_factor
             dynamic_max_ratio = max_ratio_parallel * (1 - perp_factor) + max_ratio_perp * perp_factor
@@ -134,20 +134,23 @@ def associate_masks_to_boxes(
             if containment_ratio >= containment_threshold and dynamic_min_ratio <= area_ratio <= dynamic_max_ratio:
                 candidate_boxes.append({'row': row, 'containment': containment_ratio, 'true_depth': true_depth})
 
-        # B. Resolve Occlusion Tie-Breakers
         if candidate_boxes:
             candidate_boxes.sort(key=lambda x: (-x['containment'], x['true_depth']))
             winning_candidate = candidate_boxes[0]
             best_box_row = winning_candidate['row']
             
-            y_coords, x_coords = np.nonzero(mask)
-            mask_cx = np.mean(x_coords) if len(x_coords) > 0 else 0
-            
             track_wins[int(best_box_row['track_id'])].append({
-                'mask': mask, 'score': float(score), 'mask_cx': mask_cx, 'a_stats': a_stats, 'c_stats': c_stats
+                'score': score, 
+                'mask_cx': mask_cx, 
+                'mask_cy': mask_cy,
+                'area': total_mask_pixels,
+                'a_stats': a_stats, 
+                'c_stats': c_stats,
+                'skew_factor': skew_factor, 
+                'is_rear': is_rear 
             })
 
-    # C. Geometric Left/Right Assignment
+    # C. Geometric Left/Right Assignment 
     updated_rows = []
     for _, row in df_2d_boxes.iterrows():
         row_dict = row.to_dict()
@@ -156,53 +159,102 @@ def associate_masks_to_boxes(
         
         row_dict['frame_generated_masks'] = num_generated
         row_dict['frame_valid_masks'] = num_valid
+        
         row_dict['left_pixel_count'] = None      
-        row_dict['left_avg_hsv_opc'] = None      
+        row_dict['left_avg_hsv_opc'] = None 
+        row_dict['left_mask_cx'] = None          
+        row_dict['left_mask_cy'] = None          
+        
         row_dict['right_pixel_count'] = None
         row_dict['right_avg_hsv_opc'] = None
+        row_dict['right_mask_cx'] = None         
+        row_dict['right_mask_cy'] = None         
+        
         row_dict['associated_masks'] = "[]"
         
         if claimed_masks:
+            # Sort masks by SAM Score (Descending)
             claimed_masks = sorted(claimed_masks, key=lambda x: x['score'], reverse=True)
             vehicle_cx = row['center_x']
+            box_w = row['box_width']
+            
+            base_skew = claimed_masks[0]['skew_factor']
+            centerline_shift = base_skew * box_w * 0.18
+            shifted_cx = vehicle_cx + centerline_shift
             
             if len(claimed_masks) == 1:
                 m = claimed_masks[0]
-                is_on_left = m['mask_cx'] < vehicle_cx
+                is_on_left = m['mask_cx'] < shifted_cx
+                is_rear_target = m['is_rear'] 
                 
-                if (is_on_left and is_rear) or (not is_on_left and not is_rear):
+                if (is_on_left and is_rear_target) or (not is_on_left and not is_rear_target):
                     row_dict['left_pixel_count'] = m['a_stats']
                     row_dict['left_avg_hsv_opc'] = m['c_stats']
+                    row_dict['left_mask_cx'] = m['mask_cx']
+                    row_dict['left_mask_cy'] = m['mask_cy']
                 else:
                     row_dict['right_pixel_count'] = m['a_stats']
                     row_dict['right_avg_hsv_opc'] = m['c_stats']
+                    row_dict['right_mask_cx'] = m['mask_cx']
+                    row_dict['right_mask_cy'] = m['mask_cy']
                     
             elif len(claimed_masks) >= 2:
                 m1, m2 = claimed_masks[0], claimed_masks[1]
-                left_m, right_m = (m1, m2) if m1['mask_cx'] < m2['mask_cx'] else (m2, m1)
                 
-                if is_rear:
-                    row_dict['left_pixel_count'] = left_m['a_stats']
-                    row_dict['left_avg_hsv_opc'] = left_m['c_stats']
-                    row_dict['right_pixel_count'] = right_m['a_stats']
-                    row_dict['right_avg_hsv_opc'] = right_m['c_stats']
+                # Centerline Occlusion Bug Fix
+                m1_is_left = m1['mask_cx'] < shifted_cx
+                m2_is_left = m2['mask_cx'] < shifted_cx
+                
+                if m1_is_left == m2_is_left:
+                    m = m1
+                    is_on_left = m['mask_cx'] < shifted_cx
+                    is_rear_target = m['is_rear'] 
+                    
+                    if (is_on_left and is_rear_target) or (not is_on_left and not is_rear_target):
+                        row_dict['left_pixel_count'] = m['a_stats']
+                        row_dict['left_avg_hsv_opc'] = m['c_stats']
+                        row_dict['left_mask_cx'] = m['mask_cx']
+                        row_dict['left_mask_cy'] = m['mask_cy']
+                    else:
+                        row_dict['right_pixel_count'] = m['a_stats']
+                        row_dict['right_avg_hsv_opc'] = m['c_stats']
+                        row_dict['right_mask_cx'] = m['mask_cx']
+                        row_dict['right_mask_cy'] = m['mask_cy']
                 else:
-                    row_dict['left_pixel_count'] = right_m['a_stats']
-                    row_dict['left_avg_hsv_opc'] = right_m['c_stats']
-                    row_dict['right_pixel_count'] = left_m['a_stats']
-                    row_dict['right_avg_hsv_opc'] = left_m['c_stats']
+                    left_m, right_m = (m1, m2) if m1['mask_cx'] < m2['mask_cx'] else (m2, m1)
+                    is_rear_target = left_m['is_rear'] 
+                    
+                    if is_rear_target: 
+                        row_dict['left_pixel_count'] = left_m['a_stats']
+                        row_dict['left_avg_hsv_opc'] = left_m['c_stats']
+                        row_dict['left_mask_cx'] = left_m['mask_cx']
+                        row_dict['left_mask_cy'] = left_m['mask_cy']
+                        
+                        row_dict['right_pixel_count'] = right_m['a_stats']
+                        row_dict['right_avg_hsv_opc'] = right_m['c_stats']
+                        row_dict['right_mask_cx'] = right_m['mask_cx']
+                        row_dict['right_mask_cy'] = right_m['mask_cy']
+                    else:
+                        row_dict['left_pixel_count'] = right_m['a_stats']
+                        row_dict['left_avg_hsv_opc'] = right_m['c_stats']
+                        row_dict['left_mask_cx'] = right_m['mask_cx']
+                        row_dict['left_mask_cy'] = right_m['mask_cy']
+                        
+                        row_dict['right_pixel_count'] = left_m['a_stats']
+                        row_dict['right_avg_hsv_opc'] = left_m['c_stats']
+                        row_dict['right_mask_cx'] = left_m['mask_cx']
+                        row_dict['right_mask_cy'] = left_m['mask_cy']
 
             row_dict['associated_masks'] = str([
-                [m['mask_cx'], 0, round(m['score'], 4), m['a_stats'], m['c_stats']] for m in claimed_masks
+                [m['mask_cx'], m['mask_cy'], round(m['score'], 4), m['a_stats'], m['c_stats']] for m in claimed_masks
             ])
 
         updated_rows.append(row_dict)
 
     return pd.DataFrame(updated_rows)
 
-
 # ==========================================
-# 3. MASTER PIPELINE ENGINE
+# 3. MASTER PIPELINE ENGINE (Atomic + Hybrid)
 # ==========================================
 def process_all_valid_images_with_sam(
     camera_dataframes, 
@@ -212,26 +264,29 @@ def process_all_valid_images_with_sam(
     processor, 
     model, 
     device, 
-    prompt="orange turn signal .",
+    inference_targets=None,       # 🚨 NEW: Pass your atomic prompts here
     exclude_prompt=None,          
-    sam_conf_threshold=0.15,      
-    sam_mask_threshold=0.50,      
+    sam_conf_threshold=0.50,      
+    sam_mask_threshold=0.80,      
     containment_threshold=0.50,   
     min_mask_area=20,
     amber_lower_hsv=(10, 100, 100),  
     amber_upper_hsv=(25, 255, 255),  
-    save_masks=False,
     target_object_types=['Car', 'Van', 'Truck', 'Bus', 'Trailer', 'E-Scooter', 'Motorcycle']
 ):
-    """Processes sequential sensor data, generates SAM masks, extracts colors, and maps them to 3D targets."""
+    """Orchestrates the Tensor Relay Race: GPU AI generation -> CPU OpenCV extraction -> GPU Geometric Intersection."""
+    
+    # Safely default to our robust atomic targets if none are provided
+    if inference_targets is None:
+        inference_targets = [
+            {"text": "car taillight", "is_rear": True},
+            {"text": "car headlight", "is_rear": False}
+        ]
+
     print("="*60)
-    print(f"🚀 STARTING FULL 360° SAM 3.1 INFERENCE")
-    print(f"🎯 Target Prompt: '{prompt}'")
+    print(f"🚀 STARTING FULL 360° HYBRID-TENSOR INFERENCE")
     print(f"📦 Target Objects: {target_object_types}") 
-    if exclude_prompt:            
-        print(f"🚫 Exclude Prompt: '{exclude_prompt}'")
-    if not save_masks:
-        print(f"⚡ I/O Bypass Active: Masks will not be saved to disk")
+    print(f"🎯 Atomic Targets: {[t['text'] for t in inference_targets]}") 
     print("="*60)
 
     # A. Dynamic Target Filtering
@@ -244,21 +299,17 @@ def process_all_valid_images_with_sam(
                     if 'camera' not in df_filtered.columns:
                         df_filtered['camera'] = cam
                     valid_dfs.append(df_filtered)
-        if not valid_dfs:
-            return pd.DataFrame()
+        if not valid_dfs: return pd.DataFrame()
         df_2d_boxes = pd.concat(valid_dfs, ignore_index=True)
     else:
         df_2d_boxes = camera_dataframes.copy()
         if not df_2d_boxes.empty and 'object_type' in df_2d_boxes.columns:
             df_2d_boxes = df_2d_boxes[df_2d_boxes['object_type'].isin(target_object_types)]
 
-    if df_2d_boxes.empty:
-        return pd.DataFrame()
+    if df_2d_boxes.empty: return pd.DataFrame()
 
     if 'x' in df_2d_boxes.columns and 'center_x' not in df_2d_boxes.columns:
-        df_2d_boxes = df_2d_boxes.rename(columns={
-            'x': 'center_x', 'y': 'center_y', 'width': 'box_width', 'length': 'box_height'
-        })
+        df_2d_boxes = df_2d_boxes.rename(columns={'x': 'center_x', 'y': 'center_y', 'width': 'box_width', 'length': 'box_height'})
 
     # B. Time-Syncing
     def get_image_timestamp(row):
@@ -271,9 +322,7 @@ def process_all_valid_images_with_sam(
     df_2d_boxes['image_associated_timestamp'] = df_2d_boxes.apply(get_image_timestamp, axis=1)
     df_2d_boxes = df_2d_boxes.dropna(subset=['image_associated_timestamp'])
     
-    if df_2d_boxes.empty:
-        return pd.DataFrame()
-        
+    if df_2d_boxes.empty: return pd.DataFrame()
     df_2d_boxes['image_associated_timestamp'] = df_2d_boxes['image_associated_timestamp'].astype(int)
 
     # C. Image Processing & Execution
@@ -283,17 +332,13 @@ def process_all_valid_images_with_sam(
     np_amber_lower = np.array(amber_lower_hsv, dtype=np.uint8)
     np_amber_upper = np.array(amber_upper_hsv, dtype=np.uint8)
     
-    # Check orientation dynamically based on the user's string prompt
-    is_rear_target = "taillight" in prompt.lower()
-    
     for index, row in tqdm(unique_images.iterrows(), total=len(unique_images), desc="Processing Images"):
         cam = row['camera']
         master_ts = row['timestamp']
         img_time = row['image_associated_timestamp'] 
         
         image_path = os.path.join(data_root, cam, f"{img_time}.jpg") 
-        if not os.path.exists(image_path): 
-            continue 
+        if not os.path.exists(image_path): continue 
 
         raw_img = cv2.imread(image_path)
         if raw_img is None: continue
@@ -306,55 +351,87 @@ def process_all_valid_images_with_sam(
         img_hsv = cv2.cvtColor(flat_img, cv2.COLOR_RGB2HSV)
         full_amber_mask = cv2.inRange(img_hsv, np_amber_lower, np_amber_upper) > 0
 
-        masks, scores = generate_sam3_masks(
-            image_path=pil_image, text_prompt=prompt, exclude_prompt=exclude_prompt,   
-            processor=processor, model=model, device=device, 
-            conf_threshold=sam_conf_threshold, mask_threshold=sam_mask_threshold
-        )
+        # Phase 1: Atomic AI Inference (GPU Tensors)
+        all_masks_tensors = []
+        all_scores_tensors = []
+        all_is_rear_flags = []
+        
+        for target in inference_targets:
+            masks_t, scores_t = generate_sam3_masks(
+                image_path=pil_image, 
+                text_prompt=target["text"], 
+                exclude_prompt=exclude_prompt,   
+                processor=processor, model=model, device=device, 
+                conf_threshold=sam_conf_threshold, mask_threshold=sam_mask_threshold
+            )
+            
+            if len(masks_t) > 0:
+                all_masks_tensors.append(masks_t)
+                all_scores_tensors.append(scores_t)
+                all_is_rear_flags.extend([target["is_rear"]] * len(masks_t))
 
         df_cars_in_image = df_2d_boxes[(df_2d_boxes['camera'] == cam) & (df_2d_boxes['timestamp'] == master_ts)]
 
+        if len(all_masks_tensors) == 0:
+            continue
+            
+        # Concat GPU Tensors
+        master_masks_tensor = torch.cat(all_masks_tensors, dim=0)
+        master_scores_tensor = torch.cat(all_scores_tensors, dim=0)
+
+        # Phase 2: OpenCV Amber Math
         mask_amber_stats = []
         mask_color_stats = []
         num_valid_masks = 0
         
-        if len(masks) > 0:
-            for m in masks:
-                mask_bool = m > 0
-                total_px = np.sum(mask_bool)
+        masks_cpu = master_masks_tensor.cpu().numpy()
+        
+        for m_np in masks_cpu:
+            mask_bool = m_np > 0
+            total_px = np.sum(mask_bool)
+            
+            if total_px < min_mask_area:
+                mask_amber_stats.append((int(total_px), 0))
+                mask_color_stats.append((0, 0, 0))
+                continue
                 
-                if total_px < min_mask_area:
-                    mask_amber_stats.append((0, 0))
-                    mask_color_stats.append((0, 0, 0))
-                    continue
-                    
-                num_valid_masks += 1
-                avg_hsv = tuple(np.mean(img_hsv[mask_bool], axis=0).round().astype(int))
-                mask_color_stats.append(avg_hsv)
-                
-                amber_count = np.sum(mask_bool & full_amber_mask)
-                mask_amber_stats.append((int(total_px), int(amber_count)))
+            num_valid_masks += 1
+            amber_pixels_mask = mask_bool & full_amber_mask
+            amber_count = np.sum(amber_pixels_mask)
+            
+            if amber_count > 0:
+                avg_hsv_amber_only = tuple(np.mean(img_hsv[amber_pixels_mask], axis=0).round().astype(int))
+            else:
+                avg_hsv_amber_only = (0, 0, 0)
+            
+            mask_color_stats.append(avg_hsv_amber_only)
+            mask_amber_stats.append((int(total_px), int(amber_count)))
 
+        # Phase 3: Hardware Hybrid Geometric Engine 
         df_verified = associate_masks_to_boxes(
             df_2d_boxes=df_cars_in_image, 
-            masks=masks, 
-            scores=scores,
+            masks_tensor=master_masks_tensor, 
+            scores_tensor=master_scores_tensor,
+            is_rear_flags=all_is_rear_flags,  
             amber_stats=mask_amber_stats, 
             color_stats=mask_color_stats, 
             containment_threshold=containment_threshold, 
             min_mask_area=min_mask_area,
-            save_masks=save_masks,
-            is_rear=is_rear_target,      
-            num_generated=len(masks),    
+            num_generated=len(master_masks_tensor),    
             num_valid=num_valid_masks    
         )
         
         if not df_verified.empty:
             all_associations.append(df_verified)
 
-    # D. Final Master DataFrame Stitching & Cleanup
+   # D. Final Master DataFrame Stitching
     if all_associations:
-        df_final_master = pd.concat(all_associations, ignore_index=True)
+        # 🚨 THE FIX: Strip entirely empty columns from the individual chunks to silence the FutureWarning
+        cleaned_associations = [df.dropna(axis=1, how='all') for df in all_associations]
+        
+        # Stitch them together (Pandas will automatically rebuild any missing columns with clean NaNs)
+        df_final_master = pd.concat(cleaned_associations, ignore_index=True)
+        
         df_final_master = df_final_master.sort_values(by=['timestamp', 'camera', 'track_id']).reset_index(drop=True)
         
         if 'image_associated_timestamp' in df_final_master.columns:
