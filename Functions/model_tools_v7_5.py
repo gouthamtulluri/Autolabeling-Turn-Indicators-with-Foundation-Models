@@ -111,7 +111,7 @@ def associate_masks_to_boxes(
     containment_threshold=0.50, 
     min_mask_area=20, 
     num_generated=0,     
-    num_valid=0          
+    num_valid=0
 ):
     """Executes geometric intersections on the GPU, resolving ties by AI Confidence Score."""
     yaw_col = 'yaw_3d'            
@@ -295,8 +295,13 @@ def process_all_valid_images_with_sam(
     min_mask_area=20,
     amber_lower_hsv=(10, 60, 70),  
     amber_upper_hsv=(30, 255, 255),  
-    target_object_types=['Car', 'Van', 'Truck', 'Bus', 'Trailer', 'E-Scooter', 'Motorcycle']
+    target_object_types=['Car', 'Van', 'Truck', 'Bus', 'Trailer', 'E-Scooter', 'Motorcycle'],
+    save_csv=False
 ):
+    """CSV Parameters"""
+    output_dir="runs/result"
+    checkpoint_interval=200
+    
     """Orchestrates the Tensor Relay Race: GPU AI generation -> CPU OpenCV extraction -> GPU Geometric Intersection."""
     
     # Safely default to our robust atomic targets if none are provided
@@ -360,11 +365,27 @@ def process_all_valid_images_with_sam(
         master_ts = row['timestamp']
         img_time = row['image_associated_timestamp'] 
         
+        # 🚨 FIX 1: Extract the cars for this image immediately so they aren't forgotten
+        df_cars_in_image = df_2d_boxes[(df_2d_boxes['camera'] == cam) & (df_2d_boxes['timestamp'] == master_ts)]
+        if df_cars_in_image.empty: 
+            continue
+
         image_path = os.path.join(data_root, cam, f"{img_time}.jpg") 
-        if not os.path.exists(image_path): continue 
+        
+        # 🚨 FIX 2: Preserve cars with blank stats if image is missing
+        if not os.path.exists(image_path): 
+            df_blank = associate_masks_to_boxes(df_cars_in_image, [], [], [], [], [])
+            all_associations.append(df_blank)
+            continue 
 
         raw_img = cv2.imread(image_path)
-        if raw_img is None: continue
+        
+        # 🚨 FIX 3: Preserve cars with blank stats if image is corrupted
+        if raw_img is None: 
+            df_blank = associate_masks_to_boxes(df_cars_in_image, [], [], [], [], [])
+            all_associations.append(df_blank)
+            continue
+            
         img_rgb = cv2.cvtColor(raw_img, cv2.COLOR_BGR2RGB)
         
         undistort_function = calib_data['cameras'][cam]['undistort_function']
@@ -390,9 +411,12 @@ def process_all_valid_images_with_sam(
                 all_scores_tensors.append(scores_t)
                 all_is_rear_flags.extend([target["is_rear"]] * len(masks_t))
 
-        df_cars_in_image = df_2d_boxes[(df_2d_boxes['camera'] == cam) & (df_2d_boxes['timestamp'] == master_ts)]
+        # (Note: df_cars_in_image used to be extracted here. It is now safely at the top).
 
+        # 🚨 FIX 4: Preserve cars with blank stats if SAM finds zero masks
         if len(all_masks_tensors) == 0:
+            df_blank = associate_masks_to_boxes(df_cars_in_image, [], [], [], [], [])
+            all_associations.append(df_blank)
             continue
             
         # Concat GPU Tensors
@@ -441,6 +465,13 @@ def process_all_valid_images_with_sam(
         
         if not df_verified.empty:
             all_associations.append(df_verified)
+            
+        if save_csv and len(all_associations) > 0 and len(all_associations) % checkpoint_interval == 0:
+            os.makedirs(output_dir, exist_ok=True)
+            chkpt_df = pd.concat([d.dropna(axis=1, how='all') for d in all_associations], ignore_index=True)
+            chkpt_path = os.path.join(output_dir, "SAM3_hybrid_checkpoint.csv")
+            chkpt_df.to_csv(chkpt_path, index=False)
+            tqdm.write(f"  💾 CHECKPOINT: Flushed {len(chkpt_df)} rows to {chkpt_path}")
 
    # D. Final Master DataFrame Stitching
     if all_associations:
@@ -454,6 +485,12 @@ def process_all_valid_images_with_sam(
         
         if 'image_associated_timestamp' in df_final_master.columns:
             df_final_master = df_final_master.drop(columns=['image_associated_timestamp'])
+        
+        if save_csv:
+            os.makedirs(output_dir, exist_ok=True)
+            final_path = os.path.join(output_dir, "SAM3_hybrid_final.csv")
+            df_final_master.to_csv(final_path, index=False)
+            print(f"💾 FINAL SAVED: {final_path}")
             
         print("\n🎉 PIPELINE COMPLETE!")
         return df_final_master
