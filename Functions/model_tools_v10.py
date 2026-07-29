@@ -116,6 +116,44 @@ def should_flip_logic(cam_name, yaw_3d):
     elif cam_name == "right_camera":
         return not ((0 <= yaw < 1.57) or (4.71 <= yaw <= 6.28))
     return False
+    
+    # Camera orientations in radians based on dataset calibration
+    cam_yaws = {
+        "front_left_camera": math.radians(20.9),
+        "front_right_camera": math.radians(-19.0),
+        "back_left_camera": math.radians(162.2),
+        "back_right_camera": math.radians(-159.6),
+        "left_camera": math.radians(91.7),
+        "right_camera": math.radians(-89.8)
+    }
+    cam_yaw = cam_yaws.get(cam_name, 0.0)
+    
+    yaw = yaw_3d % (2 * math.pi)
+    if yaw < 0: yaw += 2 * math.pi
+        
+    cam_yaw = cam_yaw % (2 * math.pi)
+    if cam_yaw < 0: cam_yaw += 2 * math.pi
+        
+    diff = (yaw - cam_yaw) % (2 * math.pi)
+    if diff < 0: diff += 2 * math.pi
+        
+    # Flip logic if the vehicle is facing towards the camera (relative angle between 90 and 270 deg)
+    if math.pi / 2 <= diff <= 3 * math.pi / 2:
+        return True
+    else:
+        return False
+    yaw = yaw_3d % (2 * math.pi)
+    if yaw < 0: yaw += 2 * math.pi
+        
+    if cam_name == "front_left_camera" or cam_name == "front_right_camera":
+        return not (0 <= yaw < 3.14)
+    elif cam_name == "back_left_camera" or cam_name == "back_right_camera":
+        return not (3.14 <= yaw < 6.28)
+    elif cam_name == "left_camera":
+        return not (1.57 <= yaw < 4.71)
+    elif cam_name == "right_camera":
+        return not ((0 <= yaw < 1.57) or (4.71 <= yaw <= 6.28))
+    return False
 
 def associate_masks_to_boxes(
     df_2d_boxes, 
