@@ -44,7 +44,7 @@ def extract_2d_boxes_from_annotations(annotations: list, vTl: np.ndarray, cTv: n
         M = T @ R
         c_transformed = (M @ c_scaled.T).T  
         all_corners.append(c_transformed)
-        meta_info.append({'track_id': ann['track_id'], 'object_type': ann['object_type'], 'x_3d': ann['position'][0], 'y_3d': ann['position'][1], 'z_3d': ann['position'][2], 'yaw_3d': yaw})
+        meta_info.append({'track_id': ann['track_id'], 'object_type': ann['object_type'], 'x_3d': ann['position'][0], 'y_3d': ann['position'][1], 'z_3d': ann['position'][2], 'yaw_3d': yaw, 'width_3d': dims[0], 'length_3d': dims[1]})
 
     all_corners = np.vstack(all_corners)  
 
@@ -124,6 +124,8 @@ def extract_2d_boxes_from_annotations(annotations: list, vTl: np.ndarray, cTv: n
             'y_3d': meta_info[i]['y_3d'],
             'z_3d': meta_info[i]['z_3d'],
             'yaw_3d': meta_info[i]['yaw_3d'],
+            'width_3d': meta_info[i]['width_3d'],
+            'length_3d': meta_info[i]['length_3d'],
             'width': width,
             'length': length,
             'rear_cx': rear_cx,
@@ -194,7 +196,7 @@ def generate_camera_transform(target_camera, sync_table, calib_data, annots_time
         # ---> CHANGED: Added front/rear coordinates to DataFrame structure
         df_camera_boxes = df_camera_boxes[[
             'timestamp', 'camera_timestamp', 'track_id', 'object_type', 
-            'x', 'y', 'x_3d', 'y_3d', 'z_3d', 'yaw_3d', 'width', 'length',
+            'x', 'y', 'x_3d', 'y_3d', 'z_3d', 'yaw_3d', 'width_3d', 'length_3d', 'width', 'length',
             'rear_cx', 'rear_cy', 'front_cx', 'front_cy', 'rear_corners_2d', 'front_corners_2d'
         ]]
         
