@@ -210,22 +210,23 @@ def associate_masks_to_boxes(
             pixels_in_box = torch.sum((mask > 0) & face_mask).item()
             
             if pixels_in_box > 0:
-                containment_ratio = pixels_in_box / total_mask_pixels
-                box_area = car.get('box_area', 0)
-                area_ratio = total_mask_pixels / box_area if box_area > 0 else 0
-                yaw = car['yaw_3d'] if car['yaw_3d'] is not None and not pd.isna(car['yaw_3d']) else 0.0
-                if car['cam_name'] in ['left_camera', 'right_camera']:
-                    import math
-                    perp_factor = abs(math.sin(yaw))
-                else:
-                    import math
-                    perp_factor = abs(math.cos(yaw))
+                candidates_2d.append({'car': car, 'containment': 0, 'pixels_in_box': pixels_in_box})
+                # containment_ratio = pixels_in_box / total_mask_pixels
+                # box_area = car.get('box_area', 0)
+                # area_ratio = total_mask_pixels / box_area if box_area > 0 else 0
+                # yaw = car['yaw_3d'] if car['yaw_3d'] is not None and not pd.isna(car['yaw_3d']) else 0.0
+                # if car['cam_name'] in ['left_camera', 'right_camera']:
+                #     import math
+                #     perp_factor = abs(math.sin(yaw))
+                # else:
+                #     import math
+                #     perp_factor = abs(math.cos(yaw))
                 
-                dynamic_min_ratio = 0.002 * (1 - perp_factor) + 0.001 * perp_factor
-                dynamic_max_ratio = 0.30 * (1 - perp_factor) + 0.05 * perp_factor
+                # dynamic_min_ratio = 0.002 * (1 - perp_factor) + 0.001 * perp_factor
+                # dynamic_max_ratio = 0.30 * (1 - perp_factor) + 0.05 * perp_factor
                 
-                if containment_ratio >= containment_threshold and dynamic_min_ratio <= area_ratio <= dynamic_max_ratio:
-                    candidates_2d.append({'car': car, 'containment': containment_ratio, 'pixels_in_box': pixels_in_box})
+                # if containment_ratio >= containment_threshold and dynamic_min_ratio <= area_ratio <= dynamic_max_ratio:
+                #     candidates_2d.append({'car': car, 'containment': containment_ratio, 'pixels_in_box': pixels_in_box})
                     
             if m3d is not None:
                 row = car['row']

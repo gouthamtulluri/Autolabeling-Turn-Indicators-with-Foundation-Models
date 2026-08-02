@@ -25,8 +25,6 @@ def generate_da3_depth_map(flat_img, model_DA3, target_shape):
     """
     Generates the DA3 depth map and resizes it to the target camera shape (H, W).
     """
-    import torch
-    import cv2
     print("   🧠 Collision detected! Lazy-loading DA3 Relative Depth Map...")
     with torch.no_grad():
         prediction = model_DA3.inference([flat_img])
