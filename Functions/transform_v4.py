@@ -135,6 +135,7 @@ def extract_2d_boxes_from_annotations(annotations: list, vTl: np.ndarray, cTv: n
             'rear_corners_2d': rear_corners.tolist(),
             'front_corners_2d': front_corners.tolist()
         })
+        
 
     return extracted_boxes
 
