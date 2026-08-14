@@ -520,8 +520,11 @@ def process_all_valid_images_with_sam(
         K = None
         lTc = None
         dense_cam_z = None
+
+        if valid_lidar is None:
+            print("valid_lidar is None")
         
-        if valid_lidar and depth_processor is not None and depth_model is not None:
+        if valid_lidar and depth_model is not None:
             lidar_data = np.load(lidar_path)
             pts_raw = np.vstack([lidar_data['x'], lidar_data['y'], lidar_data['z']]).T
             pts_hom = np.hstack((pts_raw, np.ones((pts_raw.shape[0], 1))))
@@ -610,6 +613,13 @@ def process_all_valid_images_with_sam(
             mask_color_stats.append(hsv_avg)
             
             median_3d = None
+            if dense_cam_z is None:
+                print("dense_cam_z is None")
+            if K is None:
+                print("K is None")
+            if lTc is None:
+                print("lTc is None")
+            
             if dense_cam_z is not None and K is not None and lTc is not None:
                 y_indices, x_indices = np.where(m_np > 0)
                 if len(x_indices) > 0:

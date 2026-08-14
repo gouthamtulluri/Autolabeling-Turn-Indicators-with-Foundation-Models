@@ -27,17 +27,21 @@ def get_dense_metric_depth(image_np, lidar_u, lidar_v, lidar_cam_z, processor, m
     
     if processor is None:
         # 🚀 Depth Anything V3 Path (Custom Model)
+        import os, sys
+        from contextlib import redirect_stdout
         with torch.no_grad():
-            if hasattr(model, 'infer_image'):
-                raw_depth = model.infer_image(image_np) # DA v2/v3 standard API
-            elif hasattr(model, 'inference'):
-                pred = model.inference([image_np]) # Fallback for some wrapper APIs
-                raw_depth = pred.depth[0] if hasattr(pred, 'depth') else pred[0]
-            else:
-                # If it's a raw torch module without infer_image wrapper
-                from torchvision.transforms import Compose
-                raw_depth = model(torch.from_numpy(image_np).permute(2,0,1).unsqueeze(0).float().to(device))
-                raw_depth = raw_depth.squeeze().cpu().numpy()
+            # Suppress the noisy [INFO] prints from the model itself
+            with open(os.devnull, 'w') as f, redirect_stdout(f):
+                if hasattr(model, 'infer_image'):
+                    raw_depth = model.infer_image(image_np) # DA v2/v3 standard API
+                elif hasattr(model, 'inference'):
+                    pred = model.inference([image_np]) # Fallback for some wrapper APIs
+                    raw_depth = pred.depth[0] if hasattr(pred, 'depth') else pred[0]
+                else:
+                    # If it's a raw torch module without infer_image wrapper
+                    from torchvision.transforms import Compose
+                    raw_depth = model(torch.from_numpy(image_np).permute(2,0,1).unsqueeze(0).float().to(device))
+                    raw_depth = raw_depth.squeeze().cpu().numpy()
                 
         # Resize to original image shape if needed
         if raw_depth.shape[:2] != (H_img, W_img):

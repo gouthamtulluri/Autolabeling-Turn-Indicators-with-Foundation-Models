@@ -8,7 +8,8 @@ import cv2
 import torch
 from PIL import Image
 from tqdm import tqdm
-from Functions.transform_v5 import project_lidar_to_2d
+from Functions.transform_v6 import project_lidar_to_2d
+from Functions.cnn_dense_depth import get_dense_metric_depth
 
 # ==========================================
 # 0. OPTIMIZED SAM 3.1 INFERENCE ENGINE (GPU TENSORS)
@@ -140,18 +141,12 @@ def associate_masks_to_boxes(
         cam_name = row['camera']
         track_id = int(row['track_id'])
         yaw_val = row.get('yaw_3d', None)
-        
-        if cam_name in side_cameras:
-            true_depth = abs(row['x_3d']) if 'x_3d' in row and not pd.isna(row['x_3d']) else float('inf')
-        else:
-            true_depth = abs(row['y_3d']) if 'y_3d' in row and not pd.isna(row['y_3d']) else float('inf')
             
         w, h = row.get('box_width', 0), row.get('box_height', 0)
         box_area = w * h
         car = {
             'track_id': track_id,
             'row': row,
-            'true_depth': true_depth,
             'cam_name': cam_name,
             'yaw_3d': yaw_val,
             'box_area': box_area
@@ -243,7 +238,7 @@ def associate_masks_to_boxes(
         winner_car = None
         state_tag = 2
         is_left_vehicle = False
-        
+
         if num_candidates == 1:
             track_id = list(unique_track_ids)[0]
             if track_id in ids_3d:
@@ -278,19 +273,20 @@ def associate_masks_to_boxes(
                     is_left_vehicle = (is_on_left_screen and is_rear) or (not is_on_left_screen and not is_rear)
                     
         elif num_candidates > 1:
-            if len(candidates_3d) > 0:
-                candidates_3d.sort(key=lambda x: x['car']['true_depth'])
+            if len(candidates_3d) == 1:
                 winner = candidates_3d[0]
                 winner_car = winner['car']
                 state_tag = 1
                 is_left_vehicle = winner['l_y'] > 0
 
+
         if winner_car is not None:
             track_wins[winner_car['track_id']].append({
                 'mask_idx': i,
-                'true_depth': winner_car['true_depth'],
                 'score': score, 
                 'mask_cx': mask_cx, 'mask_cy': mask_cy,
+                'mask_cx_3d': m3d[0] if m3d is not None else None,
+                'mask_cy_3d': m3d[1] if m3d is not None else None,
                 'area': a_stats[0], 'a_stats': a_stats, 'c_stats': c_stats,
                 'is_rear': is_rear, 'yaw_3d': winner_car['yaw_3d'],
                 'cam_name': winner_car['cam_name'],
@@ -317,7 +313,8 @@ def associate_masks_to_boxes(
         row_dict['left_is_rear'] = None
         row_dict['left_mask_idx'] = None
         row_dict['left_state_tag'] = None 
-        row_dict['left_true_depth'] = None 
+        row_dict['left_cx_3d'] = None 
+        row_dict['left_cy_3d'] = None 
         
         row_dict['right_pixel_count'] = None
         row_dict['right_avg_hsv_opc'] = None
@@ -326,7 +323,8 @@ def associate_masks_to_boxes(
         row_dict['right_is_rear'] = None
         row_dict['right_mask_idx'] = None  
         row_dict['right_state_tag'] = None
-        row_dict['right_true_depth'] = None
+        row_dict['right_cx_3d'] = None
+        row_dict['right_cy_3d'] = None
         
         row_dict['associated_masks'] = "[]"
         
@@ -337,39 +335,43 @@ def associate_masks_to_boxes(
             for m in claimed_masks:
                 is_rear_target = m['is_rear'] 
                 
-                c_str = row.get("rear_corners_2d" if is_rear_target else "front_corners_2d", None)
-                valid_corners = False
-                vehicle_left_cx, vehicle_right_cx = None, None
+                if m['state_tag'] == 1:
+                    is_left_vehicle = m['is_left_vehicle']
                 
-                if type(c_str) != float and c_str is not None:
-                    try:
-                        pts = np.array(ast.literal_eval(c_str)) if isinstance(c_str, str) else np.array(c_str)
-                        if len(pts) == 4:
-                            # 3D Order mapping from transform.py:
-                            # Rear  -> [RightBottom, LeftBottom, RightTop, LeftTop]
-                            # Front -> [LeftBottom, RightBottom, LeftTop, RightTop]
-                            if is_rear_target:
-                                vehicle_right_cx = (pts[0][0] + pts[2][0]) / 2.0
-                                vehicle_left_cx  = (pts[1][0] + pts[3][0]) / 2.0
-                            else:
-                                vehicle_left_cx  = (pts[0][0] + pts[2][0]) / 2.0
-                                vehicle_right_cx = (pts[1][0] + pts[3][0]) / 2.0
-                            valid_corners = True
-                    except:
-                        pass
-                
-                if valid_corners:
-                    dist_to_vehicle_left = abs(m['mask_cx'] - vehicle_left_cx)
-                    dist_to_vehicle_right = abs(m['mask_cx'] - vehicle_right_cx)
-                    is_left_vehicle = dist_to_vehicle_left < dist_to_vehicle_right
                 else:
-                    # Fallback to centroid logic if corners are invalid
-                    if is_rear_target and 'rear_cx' in row and not pd.isna(row['rear_cx']): face_cx = row['rear_cx']
-                    elif not is_rear_target and 'front_cx' in row and not pd.isna(row['front_cx']): face_cx = row['front_cx']
-                    else: face_cx = row['center_x']
-                    
-                    is_on_left = m['mask_cx'] < face_cx
-                    is_left_vehicle = (is_on_left and is_rear_target) or (not is_on_left and not is_rear_target)
+                    c_str = row.get("rear_corners_2d" if is_rear_target else "front_corners_2d", None)
+                    valid_corners = False
+                    vehicle_left_cx, vehicle_right_cx = None, None
+
+                    if type(c_str) != float and c_str is not None:
+                        try:
+                            pts = np.array(ast.literal_eval(c_str)) if isinstance(c_str, str) else np.array(c_str)
+                            if len(pts) == 4:
+                                # 3D Order mapping from transform.py:
+                                # Rear  -> [RightBottom, LeftBottom, RightTop, LeftTop]
+                                # Front -> [LeftBottom, RightBottom, LeftTop, RightTop]
+                                if is_rear_target:
+                                    vehicle_right_cx = (pts[0][0] + pts[2][0]) / 2.0
+                                    vehicle_left_cx  = (pts[1][0] + pts[3][0]) / 2.0
+                                else:
+                                    vehicle_left_cx  = (pts[0][0] + pts[2][0]) / 2.0
+                                    vehicle_right_cx = (pts[1][0] + pts[3][0]) / 2.0
+                                valid_corners = True
+                        except:
+                            pass
+
+                    if valid_corners:
+                        dist_to_vehicle_left = abs(m['mask_cx'] - vehicle_left_cx)
+                        dist_to_vehicle_right = abs(m['mask_cx'] - vehicle_right_cx)
+                        is_left_vehicle = dist_to_vehicle_left < dist_to_vehicle_right
+                    else:
+                        # Fallback to centroid logic if corners are invalid
+                        if is_rear_target and 'rear_cx' in row and not pd.isna(row['rear_cx']): face_cx = row['rear_cx']
+                        elif not is_rear_target and 'front_cx' in row and not pd.isna(row['front_cx']): face_cx = row['front_cx']
+                        else: face_cx = row['center_x']
+
+                        is_on_left = m['mask_cx'] < face_cx
+                        is_left_vehicle = (is_on_left and is_rear_target) or (not is_on_left and not is_rear_target)
                 
                 if is_left_vehicle:
                     if row_dict['left_pixel_count'] is None:
@@ -380,7 +382,8 @@ def associate_masks_to_boxes(
                         row_dict['left_is_rear'] = is_rear_target
                         row_dict['left_mask_idx'] = m['mask_idx']
                         row_dict['left_state_tag'] = m['state_tag']
-                        row_dict['left_true_depth'] = m['true_depth']
+                        row_dict['left_cx_3d'] = m['mask_cx_3d']
+                        row_dict['left_cy_3d'] = m['mask_cy_3d']
                 else:
                     if row_dict['right_pixel_count'] is None:
                         row_dict['right_pixel_count'] = m['a_stats']
@@ -390,14 +393,16 @@ def associate_masks_to_boxes(
                         row_dict['right_is_rear'] = is_rear_target
                         row_dict['right_mask_idx'] = m['mask_idx']
                         row_dict['right_state_tag'] = m['state_tag']
-                        row_dict['right_true_depth'] = m['true_depth']
+                        row_dict['right_cx_3d'] = m['mask_cx_3d']
+                        row_dict['right_cy_3d'] = m['mask_cy_3d']
 
             # Audit Log explicitly captures the true Y-coordinate
             row_dict['associated_masks'] = str([
                 {
                     'mask_idx': m['mask_idx'], 
                     'state_tag': m['state_tag'], 
-                    'depth': round(m['true_depth'], 2) if m['true_depth'] != float('inf') else None,
+                    'cx_3d': round(m['mask_cx_3d'], 2) if m['mask_cx_3d'] is not None else None,
+                    'cy_3d': round(m['mask_cy_3d'], 2) if m['mask_cy_3d'] is not None else None,
                     'cx': m['mask_cx'], 
                     'cy': m['mask_cy'], 
                     'score': round(m['score'], 4), 
@@ -537,24 +542,24 @@ def process_all_valid_images_with_sam(
         # Step1: generating 3d dense depth map using LiDAR pcd and Depth Anything 3
         lidar_path = os.path.join(data_root, "middle_lidar", f"{master_ts}.npz")
         valid_lidar = os.path.exists(lidar_path)
-        
+
         K = None
         lTc = None
         dense_cam_z = None
         
         # transforming lidar 3d data to 2d and running DA3
-        if valid_lidar and depth_processor is not None and depth_model is not None:
+        if valid_lidar and depth_model is not None:
             
             img_h, img_w = flat_img.shape[:2]
             
-            u_valid, v_valid, true_z = project_lidar_to_2d(
+            u_valid, v_valid, true_z, K, lTc = project_lidar_to_2d(
                 lidar_path=lidar_path, 
                 calib_data=calib_data, 
-                camera_name=CAMERA, 
+                camera_name=cam, 
                 img_w=img_w, 
                 img_h=img_h)
             
-            dense_cam_z = get_dense_metric_depth(flat_img, u_valid, v_valid, cam_z_valid, depth_processor, depth_model, device)
+            dense_cam_z = get_dense_metric_depth(flat_img, u_valid, v_valid, true_z, depth_processor, depth_model, device)
         # ----------------------------------------
         
         
@@ -629,6 +634,7 @@ def process_all_valid_images_with_sam(
                 mask_color_stats.append((0, 0, 0))
                 mask_centroids_3d.append(None)
                 continue
+
                 
             num_valid_masks += 1
             mask_amber_stats.append(stats)
@@ -647,6 +653,7 @@ def process_all_valid_images_with_sam(
                         Y_c = (cy_pixel - K[1,2]) * median_cam_z / K[1,1]
                         cam_point_3d = np.array([X_c, Y_c, median_cam_z, 1.0])
                         median_3d = (lTc @ cam_point_3d)[:3]
+
             mask_centroids_3d.append(median_3d)
         # ----------------------------------------
         
