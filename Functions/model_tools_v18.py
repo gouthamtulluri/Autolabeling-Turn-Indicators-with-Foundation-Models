@@ -399,6 +399,8 @@ def associate_masks_to_boxes(
 
     return pd.DataFrame(updated_rows)
 
+
+
 # ==========================================
 # 3. MASTER PIPELINE ENGINE (Atomic + Hybrid)
 # ==========================================
