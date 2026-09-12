@@ -74,6 +74,42 @@ def generate_amber_statistics(df_master, min_amber_pct=70.0, min_simultaneous_pc
     summary = summary[final_cols].sort_values(['camera', 'start_timestamp']).reset_index(drop=True)
     return summary
 
+def log_manual_annotations(amber_stats_df, cam_name, csv_path="Manual_Annotation.csv"):
+    """
+    Isolates 'Orange Cover' vehicles and appends them to a master tracking CSV.
+    """
+    # Isolate only the vehicles classified as Orange Cover
+    orange_covers = amber_stats_df[amber_stats_df['cover_classification'] == 'Orange Cover'].copy()
+    
+    if orange_covers.empty:
+        print(f"✅ No Orange Covers found in {cam_name}. Nothing to log.")
+        return
+        
+    # Format the dataframe exactly as requested for the CSV
+    orange_covers['camera'] = cam_name
+    export_df = orange_covers[['camera', 'track_id', 'start_timestamp', 'end_timestamp']]
+    
+    # Check if CSV already exists so we only write the header row the very first time
+    file_exists = os.path.isfile(csv_path)
+    
+    # Append the rows to the CSV
+    export_df.to_csv(csv_path, mode='a', header=not file_exists, index=False)
+    
+    print(f"⚠️ Logged {len(export_df)} Orange Cover vehicle(s) from {cam_name} to {csv_path} for manual annotation!")
+    
+    
+# target_cam = "back_right_camera"
+main_df = camera_dataframes[target_cam]
+
+# 1. Generate the statistics
+amber_stats_df = generate_amber_statistics(main_df, min_amber_pct=70.0, min_simultaneous_pct=70.0)
+
+# 2. Automatically log the difficult cars to the CSV
+log_manual_annotations(amber_stats_df, cam_name=target_cam, csv_path=os.path.join(DATA_ROOT, "Manual_Annotation.csv"))
+
+# 3. View the full summary
+# display(amber_stats_df)
+
 
 def log_and_purge_orange_covers(df_master, amber_stats_df, csv_path="Manual_Annotation.csv"):
     """
