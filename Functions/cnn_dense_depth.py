@@ -87,9 +87,9 @@ def get_dense_metric_depth(image_np, lidar_u, lidar_v, lidar_cam_z, processor, m
     u = u[valid_disp]
     v = v[valid_disp]
     
-    # Disparity is inversely proportional to depth: Z = Scale / disp
-    # Calculate the exact local scale factor for every valid LiDAR point
-    sparse_scales = z * disp_sampled
+    # Model outputs Relative Depth directly, so Z = Scale * AI_Depth 
+    # Therefore, Scale = Z / AI_Depth
+    sparse_scales = z / np.clip(disp_sampled, 1e-6, None)
     global_median_scale = np.median(sparse_scales)
     
     # Create coordinate grids for interpolation
@@ -113,7 +113,7 @@ def get_dense_metric_depth(image_np, lidar_u, lidar_v, lidar_cam_z, processor, m
         )
     
     # Apply the Zonal Scale Map to the entire CNN disparity map
-    metric_depth = dense_scale_map / np.clip(disparity, 1e-6, None)
+    metric_depth = dense_scale_map * disparity
     return metric_depth
 
 def all_in_one_test_with_lidar_2(image_name, cam_name, df_cam, calib_data, sam_processor, sam_model, depth_processor, depth_model, device, seq_dir, generate_sam3_masks, box_padding=0.2):
@@ -551,12 +551,12 @@ def compare_raw_depth_vs_lidar(image_name, cam_name, df_cam, calib_data, depth_m
     u_val = u_valid[valid_disp]
     v_val = v_valid[valid_disp]
     
-    global_scale = np.median(true_z * disp_sampled)
-    global_metric_depth = global_scale / np.clip(disparity, 1e-6, None)
+    global_scale = np.median(true_z / np.clip(disp_sampled, 1e-6, None))
+    global_metric_depth = global_scale * disparity
     predicted_z_global = global_metric_depth[v_val, u_val]
     
     # 4. Apply Zonal Scale (Griddata Interpolation)
-    sparse_scales = true_z * disp_sampled
+    sparse_scales = true_z / np.clip(disp_sampled, 1e-6, None)
     from scipy.interpolate import griddata
     grid_x, grid_y = np.meshgrid(np.arange(img_w), np.arange(img_h))
     points = np.vstack((u_val, v_val)).T
@@ -568,7 +568,7 @@ def compare_raw_depth_vs_lidar(image_name, cam_name, df_cam, calib_data, depth_m
     if np.any(np.isnan(zonal_scale_map)):
         zonal_scale_map = griddata(points, sparse_scales, (grid_x, grid_y), method='nearest', fill_value=global_scale)
         
-    zonal_metric_depth = zonal_scale_map / np.clip(disparity, 1e-6, None)
+    zonal_metric_depth = zonal_scale_map * disparity
     predicted_z_zonal = zonal_metric_depth[v_val, u_val]
     
     # 4.5 Apply Global Scale + Shift (Using f_x from Camera Projection Matrix)
@@ -603,14 +603,14 @@ def compare_raw_depth_vs_lidar(image_name, cam_name, df_cam, calib_data, depth_m
     # --- RAW ---
     ax0_0 = axs[0, 0]
     im0 = ax0_0.imshow(disparity, cmap='turbo')
-    ax0_0.set_title("RAW DA3 Disparity Map", fontsize=14)
-    plt.colorbar(im0, ax=ax0_0, label='Relative Inverse Depth')
+    ax0_0.set_title("RAW DA3 Relative Depth Map", fontsize=14)
+    plt.colorbar(im0, ax=ax0_0, label='Relative Depth')
     ax0_0.axis('off')
     
     ax0_1 = axs[0, 1]
     ax0_1.scatter(true_z, raw_depth, s=2, alpha=0.3, color='purple')
     ax0_1.set_xlabel("True Physical Depth (m)")
-    ax0_1.set_ylabel("Raw Relative Depth (1 / Disparity)")
+    ax0_1.set_ylabel("Raw Relative Depth (DA3 Output)")
     ax0_1.set_title("RAW Correlation (Before ANY Scaling)", fontsize=14)
     ax0_1.grid(True, alpha=0.3)
     
