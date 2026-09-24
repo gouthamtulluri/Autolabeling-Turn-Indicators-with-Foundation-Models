@@ -4,60 +4,6 @@ import pandas as pd
 from scipy.signal import find_peaks
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# CONSTANTS
-# ─────────────────────────────────────────────────────────────────────────────
-
-INDICATOR_COLS = [
-    'rear_left_indicator',
-    'rear_right_indicator',
-    'front_left_indicator',
-    'front_right_indicator',
-]
-
-# Priority for fusing states from multiple cameras (STEADY_ON removed — track-level is binary)
-STATE_PRIORITY = {'BLINKING': 1, 'OFF': 0}
-
-# LiDAR / 3D object columns (camera-independent, taken from first non-null camera)
-LIDAR_COLS = ['x_3d', 'y_3d', 'z_3d', 'yaw_3d', 'width_3d', 'length_3d']
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# INTERNAL HELPERS
-# ─────────────────────────────────────────────────────────────────────────────
-
-def parse_amber_pct(val):
-    """Safely extract amber_pct from an indicator dict-string. Returns 0.0 on failure."""
-    if val is None:
-        return 0.0
-    try:
-        if pd.isna(val):
-            return 0.0
-    except (TypeError, ValueError):
-        pass
-    s = str(val).strip()
-    if s in ('', 'None', 'nan'):
-        return 0.0
-    try:
-        return float(ast.literal_eval(s).get('amber_pct', 0.0))
-    except Exception:
-        return 0.0
-
-
-def patch_dict(val, **kwargs):
-    """Inject key=value pairs into an indicator dict-string. Returns updated string."""
-    s = str(val).strip() if val is not None else ''
-    if s in ('', 'None', 'nan'):
-        return val
-    try:
-        d = ast.literal_eval(s)
-        d.update(kwargs)
-        return str(d)
-    except Exception:
-        return val
-
-
-
 def detect_blink_signal(signal_pct, fps,
                          detrend_window_sec, detrend_noise_factor,
                          min_detrended_range,
@@ -356,6 +302,49 @@ def detect_blinks_per_camera(
         4 new *_blink_state columns (track-level verdict)
         light_on and blink_state fields patched into each indicator dict
     """
+    
+    # ─────────────────────────────────────────────────────────────────────────────
+    # CONSTANTS
+    # ─────────────────────────────────────────────────────────────────────────────
+
+    INDICATOR_COLS = [
+        'rear_left_indicator',
+        'rear_right_indicator',
+        'front_left_indicator',
+        'front_right_indicator',
+    ]
+    
+    def patch_dict(val, **kwargs):
+        """Inject key=value pairs into an indicator dict-string. Returns updated string."""
+        s = str(val).strip() if val is not None else ''
+        if s in ('', 'None', 'nan'):
+            return val
+        try:
+            d = ast.literal_eval(s)
+            d.update(kwargs)
+            return str(d)
+        except Exception:
+            return val
+    
+    
+    def parse_amber_pct(val):
+        """Safely extract amber_pct from an indicator dict-string. Returns 0.0 on failure."""
+        if val is None:
+            return 0.0
+        try:
+            if pd.isna(val):
+                return 0.0
+        except (TypeError, ValueError):
+            pass
+        s = str(val).strip()
+        if s in ('', 'None', 'nan'):
+            return 0.0
+        try:
+            return float(ast.literal_eval(s).get('amber_pct', 0.0))
+        except Exception:
+            return 0.0
+    
+    
     df = df.copy()
 
     # Pre-create blink state columns (preserves order for all 4 even if col missing)
@@ -413,17 +402,6 @@ def detect_blinks_per_camera(
 # PUBLIC FUNCTION 2 — Fuse camera views -> global timestamp view
 # =============================================================================
 
-def highest_priority_state(states):
-    """
-    Returns the highest-priority state from a list.
-    Priority: BLINKING > OFF
-    """
-    best = 'OFF'
-    for s in states:
-        if isinstance(s, str) and STATE_PRIORITY.get(s, -1) > STATE_PRIORITY[best]:
-            best = s
-    return best
-
 
 def fuse_to_global(df_camera):
     """
@@ -453,6 +431,23 @@ def fuse_to_global(df_camera):
         left_indicator, right_indicator,
         [available LiDAR columns: x_3d, y_3d, z_3d, yaw_3d, width_3d, length_3d]
     """
+
+    def highest_priority_state(states):
+        """
+        Returns the highest-priority state from a list.
+        Priority: BLINKING > OFF
+        """
+
+        STATE_PRIORITY = {'BLINKING': 1, 'OFF': 0}
+        best = 'OFF'
+        for s in states:
+            if isinstance(s, str) and STATE_PRIORITY.get(s, -1) > STATE_PRIORITY[best]:
+                best = s
+        return best
+
+    # LiDAR / 3D object columns (camera-independent, taken from first non-null camera)
+    LIDAR_COLS = ['x_3d', 'y_3d', 'z_3d', 'yaw_3d', 'width_3d', 'length_3d']
+    
     rows = []
 
     for (ts, track_id), grp in df_camera.groupby(['timestamp', 'track_id'], sort=False):
