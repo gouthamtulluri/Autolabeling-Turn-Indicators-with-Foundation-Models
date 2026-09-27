@@ -1,6 +1,4 @@
 import os
-import math
-import itertools
 import ast
 import numpy as np
 import pandas as pd
@@ -8,47 +6,67 @@ import cv2
 import torch
 from PIL import Image
 from tqdm import tqdm
-from Functions.transform import project_lidar_to_2d
-from Functions.cnn_dense_depth import get_dense_metric_depth
+from functions.transform import project_lidar_to_2d
+from functions.da3_dense_depth import get_dense_metric_depth
+from functions.sam3_segmentation import generate_sam3_masks
 
-# ==========================================
-# 1. VERTICAL MASK EXPANSION (HELPER)
-# ==========================================
+
 def expand_mask_vertical(mask_array, expansion_ratio):
     """
     Expands a binary mask upward and downward only (width unchanged).
-    expansion_ratio: fraction of the mask's bounding-box height to add top+bottom.
-    Returns a uint8 mask of the same shape.
+    
+    Args:
+        mask_array (np.ndarray): A 2D binary array representing the mask.
+        expansion_ratio (float): Fraction of the mask's bounding-box height to add top and bottom.
+        
+    Returns:
+        np.ndarray: A uint8 mask of the same shape with the vertical expansion applied.
     """
+
     if expansion_ratio <= 0:
         return (mask_array > 0).astype(np.uint8)
+        
     mask_u8 = (mask_array > 0).astype(np.uint8)
     y_idx, _ = np.where(mask_u8 > 0)
+    
     if len(y_idx) == 0:
         return mask_u8
+        
     h = int(y_idx.max() - y_idx.min())
     k_size = max(1, int(h * expansion_ratio))
-    k_size = k_size if k_size % 2 == 1 else k_size + 1   # must be odd
+    
+    # Kernel size must be odd for symmetric morphological dilation
+    k_size = k_size if k_size % 2 == 1 else k_size + 1
+    
     if k_size < 3:
         return mask_u8
+        
     kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (1, k_size))
     return cv2.dilate(mask_u8, kernel, iterations=1)
 
 
-# ==========================================
-# 2. CIELAB AMBER METRIC (ELLIPSOID BOUNDARY)
-# ==========================================
 def extract_cielab_amber_metrics(image_rgb, mask_array,
                                   ideal_l, ideal_a, ideal_b,
                                   max_dist, b_min):
     """
-    Counts amber pixels inside mask using a CIELAB sphere + b* floor.
+    Counts amber pixels inside a mask using a CIELAB sphere and b* floor threshold.
+    
+    Args:
+        image_rgb (np.ndarray): The source RGB image array.
+        mask_array (np.ndarray): The 2D binary mask denoting the region to check.
+        ideal_l (float): Target L* value for the amber color.
+        ideal_a (float): Target a* value for the amber color.
+        ideal_b (float): Target b* value for the amber color.
+        max_dist (float): Maximum 3D Euclidean distance in LAB space to be considered amber.
+        b_min (float): Minimum b* (yellowness) floor to eliminate false positives.
 
     Returns:
-        amber_pct   (float) – amber pixels as % of total mask pixels  [primary blink signal]
-        amber_count (int)   – raw amber pixel count                    [diagnostic]
-        total_px    (int)   – total non-black mask pixels              [diagnostic / denominator]
+        tuple: (amber_pct, amber_count, total_px)
+            - amber_pct (float): Amber pixels as % of total mask pixels [primary blink signal].
+            - amber_count (int): Raw amber pixel count [diagnostic].
+            - total_px (int): Total non-black mask pixels [diagnostic / denominator].
     """
+
     valid_pixels = image_rgb[mask_array > 0]
     non_black    = np.any(valid_pixels > 0, axis=1)
     valid_pixels = valid_pixels[non_black]
@@ -63,7 +81,7 @@ def extract_cielab_amber_metrics(image_rgb, mask_array,
     a_vals = lab[:, 1].astype(float)
     b_vals = lab[:, 2].astype(float)
 
-    # Plain 3D Euclidean distance in LAB space (no per-axis weights)
+    # Plain 3D Euclidean distance in LAB space
     dist = np.sqrt(
         (L_vals - ideal_l) ** 2 +
         (a_vals - ideal_a) ** 2 +
@@ -77,72 +95,37 @@ def extract_cielab_amber_metrics(image_rgb, mask_array,
     return (amber_pct, amber_count, total_px)
 
 
-# ==========================================
-# 3. OPTIMIZED SAM 3.1 INFERENCE ENGINE (GPU TENSORS)
-# ==========================================
-def generate_sam3_masks(image_path, text_prompt, processor, model, device, exclude_prompt=None, conf_threshold=0.15, mask_threshold=0.5):
-    """Generates masks and returns them strictly as PyTorch GPU Tensors for downstream acceleration."""
-    if isinstance(image_path, str):
-        image = Image.open(image_path).convert("RGB")
-    else:
-        image = image_path.convert("RGB")
-
-    orig_w, orig_h = image.size
-
-    prompts = [text_prompt]
-    if exclude_prompt is not None:
-        prompts.append(exclude_prompt)
-
-    inputs = processor(images=image, text=prompts, return_tensors="pt")
-    inputs = {k: v.to(device=device, dtype=torch.float16 if v.dtype == torch.float32 else None) for k, v in inputs.items()}
-
-    device_type = "cuda" if "cuda" in str(device) else "cpu"
-    with torch.inference_mode(), torch.amp.autocast(device_type=device_type, dtype=torch.float16):
-        outputs = model(**inputs)
-
-    results = processor.post_process_instance_segmentation(
-        outputs,
-        threshold=conf_threshold,
-        mask_threshold=mask_threshold,
-        target_sizes=[(orig_h, orig_w)] * len(prompts)
-    )
-
-    # Keep masks and scores on the GPU
-    target_masks = results[0]["masks"]
-    target_scores = results[0]["scores"]
-
-    if len(target_masks) == 0:
-        return target_masks, target_scores
-
-    if exclude_prompt is not None and len(results) > 1:
-        exclude_masks = results[1]["masks"]
-        if len(exclude_masks) > 0:
-            forbidden_zone = torch.any(exclude_masks, dim=0)
-            target_masks = target_masks & ~forbidden_zone
-            valid_mask = target_masks.sum(dim=(1, 2)) > 10
-            target_masks = target_masks[valid_mask]
-            target_scores = target_scores[valid_mask]
-
-    # Return raw Tensors directly
-    return target_masks, target_scores
-
-
-# ==========================================
-# 4. 3D GEOMETRIC ASSOCIATION ENGINE (TENSOR MATH)
-# ==========================================
-
 def associate_masks_to_boxes(
     df_2d_boxes, 
     masks_tensor,
     scores_tensor,
     is_rear_flags,      
-    pixel_counts,   # list of int — total non-black pixels per mask (cheap, no color)
+    pixel_counts, 
     centroids_3d, 
     min_mask_area=20, 
     num_generated=0,
     num_valid=0
 ):
-    side_cameras = ['left_camera', 'right_camera']
+    """
+    Associates 2D segmentation masks with 3D/2D vehicle bounding boxes.
+    
+    This function uses a hybrid approach, matching masks via 2D bounding polygon
+    intersection and resolving ties or ambiguities using 3D spatial distancing.
+    
+    Args:
+        df_2d_boxes (pd.DataFrame): Frame-level bounding box and 3D pose data for vehicles.
+        masks_tensor (torch.Tensor): PyTorch tensor containing the generated masks.
+        scores_tensor (torch.Tensor): PyTorch tensor containing confidence scores for masks.
+        is_rear_flags (list of bool): Flags indicating if each mask targets the rear of a vehicle.
+        pixel_counts (list of int): Total non-black pixels per mask (cheap, no color overhead).
+        centroids_3d (list): The computed 3D centroids for each mask (if depth is available).
+        min_mask_area (int): Minimum pixel area for a mask to be considered valid.
+        num_generated (int): Total number of masks initially generated by the model.
+        num_valid (int): Number of masks that passed the minimum area threshold.
+        
+    Returns:
+        pd.DataFrame: A new dataframe containing updated indicator columns with the matched masks.
+    """
     
     # Set up image dimensions and device
     if len(masks_tensor) > 0:
@@ -171,7 +154,7 @@ def associate_masks_to_boxes(
             'box_area': box_area
         }
         
-        # Prepare CPU masks
+        # Prepare CPU masks for intersection logic
         cx, cy = row['center_x'], row['center_y']
         w, h = row.get('box_width', 0), row.get('box_height', 0)
         xmin, ymin = int(cx - (w / 2)), int(cy - (h / 2))
@@ -193,6 +176,7 @@ def associate_masks_to_boxes(
                 except:
                     pass
             
+            # Fallback to standard rectangular bounding box if corner points fail
             if not valid:
                 cv2.rectangle(mask_np, (max(0, xmin), max(0, ymin)), (min(img_w, xmax), min(img_h, ymax)), 1, -1)
                 
@@ -239,10 +223,12 @@ def associate_masks_to_boxes(
                 dy = m3d[1] - V_y
                 l_x = np.cos(yaw_val)*dx + np.sin(yaw_val)*dy
                 l_y = -np.sin(yaw_val)*dx + np.cos(yaw_val)*dy
+                
+                # Check if the mask's 3D projection lands within the vehicle bounds
                 if abs(l_x) <= (W/2 + box_padding) and abs(l_y) <= (L/2 + box_padding):
                     candidates_3d.append({'car': car, 'l_x': l_x, 'l_y': l_y})
                  
-        # FUSED RESOLUTION LOGIC
+        # 3D - 2D Hybrid Resolution Logic
         ids_2d = [c['car']['track_id'] for c in candidates_2d]
         ids_3d = [c['car']['track_id'] for c in candidates_3d]
         unique_track_ids = set(ids_2d + ids_3d)
@@ -263,11 +249,13 @@ def associate_masks_to_boxes(
                 state_tag = 0
                 c2d = next(c for c in candidates_2d if c['car']['track_id'] == track_id)
                 winner_car = c2d['car']
-                # 2D assignment
+                
+                # 2D assignment resolution based on bounding box geometry
                 row = winner_car['row']
                 c_str = row.get("rear_corners_2d" if is_rear else "front_corners_2d", None)
                 valid_corners = False
                 vehicle_left_cx, vehicle_right_cx = None, None
+                
                 if type(c_str) != float and c_str is not None:
                     try:
                         pts = np.array(ast.literal_eval(c_str)) if isinstance(c_str, str) else np.array(c_str)
@@ -278,6 +266,7 @@ def associate_masks_to_boxes(
                                 vehicle_left_cx, vehicle_right_cx = (pts[0][0] + pts[2][0])/2, (pts[1][0] + pts[3][0])/2
                             valid_corners = True
                     except: pass
+                    
                 if valid_corners:
                     is_left_vehicle = abs(mask_cx - vehicle_left_cx) < abs(mask_cx - vehicle_right_cx)
                 else:
@@ -286,13 +275,14 @@ def associate_masks_to_boxes(
                     is_left_vehicle = (is_on_left_screen and is_rear) or (not is_on_left_screen and not is_rear)
                     
         elif num_candidates > 1:
+            # Multi-candidate conflict resolution relying strictly on precise 3D placement
             if len(candidates_3d) == 1:
                 winner = candidates_3d[0]
                 winner_car = winner['car']
                 state_tag = 1
                 is_left_vehicle = winner['l_y'] > 0
 
-
+        # Append winning candidate to track register
         if winner_car is not None:
             track_wins[winner_car['track_id']].append({
                 'mask_idx': i,
@@ -324,7 +314,7 @@ def associate_masks_to_boxes(
         row_dict['associated_masks'] = "[]"
         
         if claimed_masks:
-            # 1. Sort masks by SAM Score (Descending)
+            # Sort masks by SAM Score (Descending) to prioritize the best segmentation
             claimed_masks = sorted(claimed_masks, key=lambda x: x['score'], reverse=True)
             
             for m in claimed_masks:
@@ -372,7 +362,6 @@ def associate_masks_to_boxes(
                 if row_dict[col_target] is None:
                     row_dict[col_target] = str({
                         'mask_idx': m['mask_idx'],
-                        # pixel_count and avg_hsv_opc are patched in after association
                         'mask_cx': m['mask_cx'],
                         'mask_cy': m['mask_cy'],
                         'is_rear': is_rear_target,
@@ -381,7 +370,7 @@ def associate_masks_to_boxes(
                         'cy_3d': m['mask_cy_3d']
                     })
 
-            # Audit Log: geometry-only (color stats patched in downstream)
+            # Log data for all associated masks in a single column
             row_dict['associated_masks'] = str([
                 {
                     'mask_idx': m['mask_idx'], 
@@ -400,10 +389,6 @@ def associate_masks_to_boxes(
     return pd.DataFrame(updated_rows)
 
 
-
-# ==========================================
-# 5. MASTER PIPELINE ENGINE (Atomic + Hybrid)
-# ==========================================
 def process_all_valid_images_with_sam(
     camera_dataframes, 
     sync_table,     
@@ -425,20 +410,58 @@ def process_all_valid_images_with_sam(
     ideal_l=205,
     ideal_a=153,
     ideal_b=208,
-    # Rear-face (taillight) specific params
     rear_max_dist=80,
     rear_b_min=135,
     rear_expansion=0.20,
-    # Front-face (headlight) specific params
     front_max_dist=80,
     front_b_min=135,
     front_expansion=0.10,
 ):
-    # Initialising Variables
-    output_dir="runs/result"
-    dataset_name = os.path.basename(os.path.normpath(data_root)) or "dataset"
-    checkpoint_interval=200
+    """
+    Master pipeline orchestrator for semantic mask generation, depth fusion, and association.
     
+    Iterates through all valid vehicle timestamps across cameras, generates masks using SAM3,
+    fuses LiDAR point clouds for dense depth estimation, and associates detected indicator 
+    masks back to their respective vehicle tracks. Finally, it extracts CIELAB color metrics
+    for the matched regions.
+    
+    Args:
+        camera_dataframes (dict or pd.DataFrame): Track-wise or frame-wise vehicle detections.
+        sync_table (dict): Lookup table to match master timestamps to camera image timestamps.
+        calib_data (dict): Calibration parameters for camera undistortion and 3D projection.
+        data_root (str): Root directory containing the raw image and LiDAR datasets.
+        processor: The main SAM3 processor instance.
+        model: The main SAM3 model instance.
+        device: Hardware device to run the inference on.
+        inference_targets (list of dict, optional): Targets to search for (e.g., headlights).
+        exclude_prompt (str, optional): Text prompt to explicitly ignore during segmentation.
+        sam_conf_threshold (float): Confidence threshold for SAM3 mask generation.
+        sam_mask_threshold (float): Threshold for binarizing SAM3 outputs.
+        min_mask_area (int): Minimum pixel area for valid masks.
+        target_object_types (list of str): List of vehicle class names to process.
+        save_csv (bool): If True, intermediate and final results are saved to disk.
+        save_masks (bool): If True, generated masks are compressed and saved to disk.
+        depth_processor: Processor for the dense depth estimation model.
+        depth_model: Model for dense depth estimation.
+        ideal_l (float): Target L* value for the indicator color.
+        ideal_a (float): Target a* value for the indicator color.
+        ideal_b (float): Target b* value for the indicator color.
+        rear_max_dist (float): Max LAB space distance for rear indicators.
+        rear_b_min (float): Min b* value for rear indicators.
+        rear_expansion (float): Vertical expansion ratio for rear indicator masks.
+        front_max_dist (float): Max LAB space distance for front indicators.
+        front_b_min (float): Min b* value for front indicators.
+        front_expansion (float): Vertical expansion ratio for front indicator masks.
+        
+    Returns:
+        pd.DataFrame: A unified dataframe containing all tracked vehicles with 
+                      matched indicator masks and their respective color metrics.
+    """
+
+    # Initialising Variables
+    output_dir = "runs/result"
+    dataset_name = os.path.basename(os.path.normpath(data_root)) or "dataset"
+    checkpoint_interval = 200
     
     # Safely default to targets if none are provided
     if inference_targets is None:
@@ -452,8 +475,6 @@ def process_all_valid_images_with_sam(
     print(f"Target Classes: {target_object_types}") 
     print(f"Segmentation Targets: {[t['text'] for t in inference_targets]}") 
     print("="*60)
-
-    
     
     # Filter given dataset for target objects
     if isinstance(camera_dataframes, dict):
@@ -474,8 +495,6 @@ def process_all_valid_images_with_sam(
 
     if df_2d_boxes.empty: return pd.DataFrame()
 
-    
-    
     # Drop a row if valid image is not present in the folder
     def get_image_timestamp(row):
         try:
@@ -490,15 +509,11 @@ def process_all_valid_images_with_sam(
     if df_2d_boxes.empty: return pd.DataFrame()
     df_2d_boxes['image_associated_timestamp'] = df_2d_boxes['image_associated_timestamp'].astype(int)
 
-    
-    
     # Image List Generation
     all_associations = []
     unique_images = df_2d_boxes[['camera', 'timestamp', 'image_associated_timestamp']].drop_duplicates()
     
-    
-    
-    # Looping via images
+    # Looping via unique images
     for index, row in tqdm(unique_images.iterrows(), total=len(unique_images), desc="Processing Images"):
         cam = row['camera']
         master_ts = row['timestamp']
@@ -510,7 +525,7 @@ def process_all_valid_images_with_sam(
 
         image_path = os.path.join(data_root, cam, f"{img_time}.jpg") 
         
-        # Preserve cars with blank stats if image is missing
+        # Preserve track ids with blank stats if image is missing
         if not os.path.exists(image_path): 
             df_blank = associate_masks_to_boxes(df_cars_in_image, [], [], [], [], [])
             all_associations.append(df_blank)
@@ -518,7 +533,7 @@ def process_all_valid_images_with_sam(
         
         raw_img = cv2.imread(image_path)
         
-        # Preserve cars with blank stats if image is corrupted
+        # Preserve track ids with blank stats if image is corrupted
         if raw_img is None: 
             df_blank = associate_masks_to_boxes(df_cars_in_image, [], [], [], [], [])
             all_associations.append(df_blank)
@@ -530,10 +545,9 @@ def process_all_valid_images_with_sam(
         undistort_function = calib_data['cameras'][cam]['undistort_function']
         flat_img = undistort_function(img_rgb)
         pil_image = Image.fromarray(flat_img)
-        
 
-        # ----------------------------------------
-        # Step1: generating 3d dense depth map using LiDAR pcd and Depth Anything 3
+        
+        # Step 1: generating 3d dense depth map using LiDAR pcd and Depth Anything 3
         lidar_path = os.path.join(data_root, "middle_lidar", f"{master_ts}.npz")
         valid_lidar = os.path.exists(lidar_path)
 
@@ -541,7 +555,7 @@ def process_all_valid_images_with_sam(
         lTc = None
         dense_cam_z = None
         
-        # transforming lidar 3d data to 2d and running DA3
+        # Transforming lidar 3d data to 2d and running DA3
         if valid_lidar and depth_model is not None:
             
             img_h, img_w = flat_img.shape[:2]
@@ -554,13 +568,9 @@ def process_all_valid_images_with_sam(
                 img_h=img_h)
             
             dense_cam_z = get_dense_metric_depth(flat_img, u_valid, v_valid, true_z, depth_processor, depth_model, device)
-        # ----------------------------------------
-        
-        
-        
-        
-        # ----------------------------------------
-        # Step2: generating masks for an image
+
+
+        # Step 2: generating SAM3 masks for an image
         all_masks_tensors = []
         all_scores_tensors = []
         all_is_rear_flags = []
@@ -579,7 +589,6 @@ def process_all_valid_images_with_sam(
                 all_scores_tensors.append(scores_t)
                 all_is_rear_flags.extend([target["is_rear"]] * len(masks_t))
                 
-
         # Preserve cars with blank stats if SAM finds zero masks
         if len(all_masks_tensors) == 0:
             df_blank = associate_masks_to_boxes(df_cars_in_image, [], [], [], [], [])
@@ -589,13 +598,9 @@ def process_all_valid_images_with_sam(
         # Concat GPU Tensors
         master_masks_tensor = torch.cat(all_masks_tensors, dim=0)
         master_scores_tensor = torch.cat(all_scores_tensors, dim=0)
-        # ----------------------------------------
+
         
-        
-        
-        
-        # ----------------------------------------
-        # Step3: cheap pixel counts + 3D centroids (no color extraction yet)
+        # Step 3: logging pixel counts + 3D centroids
         mask_pixel_counts = []
         num_valid_masks = 0
         
@@ -641,13 +646,9 @@ def process_all_valid_images_with_sam(
                         median_3d = (lTc @ cam_point_3d)[:3]
 
             mask_centroids_3d.append(median_3d)
-        # ----------------------------------------
-        
-        
-        
 
-        # ----------------------------------------
-        # Step4: associating masks to track ids & classification to left-right
+
+        # Step 4: associating masks to track ids & classification to left-right
         df_verified = associate_masks_to_boxes(
             df_2d_boxes=df_cars_in_image, 
             masks_tensor=master_masks_tensor, 
@@ -659,13 +660,9 @@ def process_all_valid_images_with_sam(
             num_generated=len(master_masks_tensor),    
             num_valid=num_valid_masks    
         )
-        # ----------------------------------------
-        
 
 
-        
-        # ----------------------------------------
-        # Step5: vertical expansion + CIELAB amber % — winning masks only
+        # Step 5: vertical expansion + CIELAB amber % for assoicated-classified masks
         INDICATOR_COLS = ['rear_left_indicator', 'rear_right_indicator',
                            'front_left_indicator', 'front_right_indicator']
 
@@ -680,7 +677,7 @@ def process_all_valid_images_with_sam(
                     winning[ast.literal_eval(str(val))['mask_idx']] = col_is_rear
                 except: pass
 
-        # Run expand + CIELAB only on the 2-4 winning masks
+        # Run vertical expansion + CIELAB filtering
         metrics_cache = {}
         for midx, is_rear in winning.items():
             if not (0 <= midx < len(masks_cpu)):
@@ -696,7 +693,7 @@ def process_all_valid_images_with_sam(
                 mdist, bmin
             )
 
-        # Patch amber_pct / amber_count / total_px back into each column dict
+        # Patch amber_pct / amber_count / total_px back into each column
         for col in INDICATOR_COLS:
             if col not in df_verified.columns:
                 continue
@@ -710,15 +707,12 @@ def process_all_valid_images_with_sam(
                         d['amber_pct'], d['amber_count'], d['total_px'] = metrics_cache[midx]
                         df_verified.at[idx, col] = str(d)
                 except: pass
-        # ----------------------------------------
 
         if not df_verified.empty:
             all_associations.append(df_verified)
-        # ----------------------------------------
 
         
-        
-        # Intermediate csv outputs to prevent data loss incase of server failure
+        # Intermediate csv outputs to prevent data loss in case of server failure
         if save_csv and len(all_associations) > 0 and len(all_associations) % checkpoint_interval == 0:
             os.makedirs(output_dir, exist_ok=True)
             chkpt_df = pd.concat([d.dropna(axis=1, how='all') for d in all_associations], ignore_index=True)
@@ -726,8 +720,6 @@ def process_all_valid_images_with_sam(
             chkpt_df.to_csv(chkpt_path, index=False)
             tqdm.write(f"CHECKPOINT: Flushed {len(chkpt_df)} rows to {chkpt_path}")
 
-            
-            
     # Master DataFrame Stitching
     if all_associations:
         cleaned_associations = [df.dropna(axis=1, how='all') for df in all_associations]
