@@ -3,20 +3,19 @@ experiments.py — Reusable experiment functions for indicator color filter anal
 
 Experiments
 -----------
-    run_max_dist_sweep()   Experiment A2: sweep MAX_DIST with B_MIN fixed.
-    run_bmin_sweep()       Experiment A3: sweep B_MIN with MAX_DIST fixed.
-
-    run_mask_threshold_ablation()      Segmentation: sweep SAM3 mask thresholds.
-    run_conf_threshold_ablation()      Segmentation: sweep SAM3 confidence thresholds.
-    run_single_sam3_inference()        Segmentation: single pass with tuned thresholds.
-    visualize_final_dataframe_per_mask() Association: dashboard for 3D mapping and vehicle association.
-
+  1  run_single_sam3_inference()            Segmentation: single pass with tuned thresholds.
+1.1  run_mask_threshold_ablation()          Segmentation: sweep SAM3 mask thresholds.
+1.2  run_conf_threshold_ablation()          Segmentation: sweep SAM3 confidence thresholds.
+  2  compare_raw_depth_vs_lidar()           Depth Estimation: compare DA3 depth vs LiDAR ground truth.
+  3  visualize_final_dataframe_per_mask()   Association: plots for 3D mapping and vehicle association.
+ 4.1 run_max_dist_sweep()                   CIELAB Filter: sweep MAX_DIST with B_MIN fixed.
+ 4.2 run_bmin_sweep()                       CIELAB Filter: sweep B_MIN with MAX_DIST fixed.
+ 5.1 run_autocorr_sweep                     Sweep autocorr_min_peak  (autocorrelation sensitivity)
+ 5.2 run_detrend_window_sweep               Sweep detrend_window_sec  (drift removal window)
 
 Typical usage in a notebook cell
 ---------------------------------
-    import sys
-    sys.path.insert(0, 'Functions')
-    from experiments import run_max_dist_sweep, run_bmin_sweep
+    from functions.experiments import run_max_dist_sweep, run_bmin_sweep
 
     run_max_dist_sweep(
         image_path      = "topic-17-files/.../frame.jpg",
@@ -29,6 +28,11 @@ Typical usage in a notebook cell
     )
 """
 
+from PIL import Image
+import ast
+import sys
+import pandas as pd
+from scipy.signal import find_peaks
 import os
 import torch
 import cv2
@@ -38,18 +42,852 @@ import matplotlib.patches as mpatches
 import matplotlib.patheffects as pe
 from matplotlib.patches import Ellipse, Rectangle
 from matplotlib.gridspec import GridSpec
+import matplotlib.patches as patches
 
 
-# ─────────────────────────────────────────────────────────────────────────────
+#--------------------------------------------------------------------------------------
+# 1 SEGMENTATION EXPERIMENTS (SAM 3 Inference & Ablations)
+
+def run_single_sam3_inference(image_path, cam_name, calib_data, generate_sam3_masks, processor, model, device, text_prompt="car taillight", exclude_prompt=None, conf_threshold=0.5, mask_threshold=0.6):
+    """
+    Executes a single SAM 3 inference pass and renders the predicted masks 
+    over the original undistorted image for visual validation.
+
+    Args:
+        image_path (str): The file path to the raw input image.
+        cam_name (str): The specific camera identifier (e.g., 'front_left_camera') 
+                        to retrieve the correct undistortion matrix.
+        calib_data (dict): The parsed calibration dictionary containing sensor intrinsics.
+        generate_sam3_masks (callable): The inference function pipeline.
+        processor (object): The HuggingFace processor.
+        model (object): The loaded SAM 3 model.
+        device (str/torch.device): Hardware acceleration target.
+        text_prompt (str, optional): The positive grounding prompt. Defaults to "car taillight".
+        exclude_prompt (str, optional): The negative grounding prompt. Defaults to None.
+        conf_threshold (float, optional): The object-level confidence threshold. Defaults to 0.5.
+        mask_threshold (float, optional): The pixel-level binary mask threshold. Defaults to 0.6.
+    """
+    # 1. Image Preparation & Undistortion
+    undistort_function = calib_data['cameras'][cam_name]['undistort_function']
+    raw_img = cv2.imread(image_path)
+    img_rgb = cv2.cvtColor(raw_img, cv2.COLOR_BGR2RGB)
+    
+    # Flatten lens distortion so masks align properly with 3D LiDAR projections later
+    flat_img = undistort_function(img_rgb)
+    pil_flat_img = Image.fromarray(flat_img)
+
+    # 2. SAM 3 Inference
+    target_masks, target_scores = generate_sam3_masks(
+        image_path=pil_flat_img, 
+        text_prompt=text_prompt, 
+        exclude_prompt=exclude_prompt,
+        processor=processor,
+        model=model,
+        device=device,
+        conf_threshold=conf_threshold, 
+        mask_threshold=mask_threshold
+    )
+
+    masks_cpu = target_masks.cpu().numpy()
+    scores_cpu = target_scores.cpu().numpy()
+
+    # 3. Visualization Setup
+    fig, ax = plt.subplots(1, 1, figsize=(16, 9))
+    fig.patch.set_facecolor('white')
+
+    ax.imshow(flat_img)
+    ax.set_title(f"SAM 3 Masks | Prompt: '{text_prompt}'", fontsize=18, color='black', fontweight='bold')
+    ax.axis('off')
+
+    legend_elements = []
+    
+    if len(masks_cpu) == 0:
+        print("No masks detected with the current thresholds.")
+    else:
+        # Overlay each valid mask with a unique random color
+        for i, (mask, score) in enumerate(zip(masks_cpu, scores_cpu)):
+            if mask.sum() == 0:
+                continue
+                
+            # Create a 4-channel RGBA overlay for alpha blending
+            solid_color = np.random.random(3)
+            overlay_color = np.concatenate([solid_color, [0.8]]) 
+            
+            h, w = mask.shape
+            color_overlay = np.zeros((h, w, 4))
+            color_overlay[mask > 0] = overlay_color
+            ax.imshow(color_overlay)
+            
+            # Create a custom legend patch to link colors with confidence scores
+            patch = mpatches.Patch(
+                color=solid_color, 
+                label=f'Mask {i+1}: {score:.2f}'
+            )
+            legend_elements.append(patch)
+
+    if legend_elements:
+        ax.legend(
+            handles=legend_elements,
+            loc='upper right',
+            title="Confidence Scores",
+            title_fontsize=12,
+            fontsize=10,
+            facecolor='white',
+            labelcolor='black',
+            edgecolor='none',
+            framealpha=0.8,
+            borderpad=1
+        )
+
+    plt.tight_layout()
+    plt.show()
+
+
+#--------------------------------------------------------------------------------------
+# 1.1 Mask Threshold Ablation
+
+def run_mask_threshold_ablation(image_path, cam_name, calib_data, generate_sam3_masks, processor, model, device, text_prompt="car headlight", fixed_conf=0.30):
+    """
+    Performs a visual ablation study on the pixel-level mask threshold (0.1 to 0.9)
+    while keeping the object-level confidence score fixed.
+
+    Args:
+        image_path (str): The file path to the raw input image.
+        cam_name (str): The specific camera identifier for undistortion.
+        calib_data (dict): The parsed calibration dictionary.
+        generate_sam3_masks (callable): The inference function pipeline.
+        processor (object): The HuggingFace processor.
+        model (object): The loaded SAM 3 model.
+        device (str/torch.device): Hardware acceleration target.
+        text_prompt (str, optional): The positive grounding prompt. Defaults to "car headlight".
+        fixed_conf (float, optional): The static confidence score to lock in. Defaults to 0.30.
+    """
+    undistort_function = calib_data['cameras'][cam_name]['undistort_function']
+    raw_img = cv2.imread(image_path)
+    img_rgb = cv2.cvtColor(raw_img, cv2.COLOR_BGR2RGB)
+    flat_img = undistort_function(img_rgb)
+    pil_image = Image.fromarray(flat_img)
+
+    # Generate a linear sweep array from 0.1 to 0.9
+    steps = np.arange(0.1, 1.0, 0.1)
+    print("Starting Ablation Grid 1: Varying Mask Threshold...")
+
+    # Create an ultra-tall 9x1 subplot to vertically stack the ablation results
+    fig1, axs1 = plt.subplots(9, 1, figsize=(16, 60), facecolor='white')
+    fig1.suptitle(
+        f"SAM 3 Mask Threshold Sweep  |  conf_threshold fixed = {fixed_conf}  |  Prompt: '{text_prompt}'",
+        fontsize=13, fontweight='bold', y=1.005
+    )
+
+    # Iteratively run inference across the threshold sweep
+    for idx, m_thresh in enumerate(steps):
+        m_val = round(m_thresh, 1)
+        ax = axs1[idx]
+
+        masks_t, _ = generate_sam3_masks(
+            image_path=pil_image,
+            text_prompt=text_prompt,
+            exclude_prompt=None,
+            processor=processor, 
+            model=model, 
+            device=device,
+            conf_threshold=fixed_conf, 
+            mask_threshold=m_val
+        )
+
+        ax.imshow(pil_image)
+        ax.axis('off')
+        ax.set_title(
+            f"mask_threshold = {m_val}   |   masks found: {len(masks_t)}",
+            fontsize=11, fontweight='bold', color='#111111', pad=4
+        )
+        ax.set_facecolor('#f7f7f7')
+
+        # Render all valid masks in a uniform Cyan color for this sweep
+        if len(masks_t) > 0:
+            mask_overlay = np.zeros((pil_image.size[1], pil_image.size[0], 4), dtype=np.float32)
+            for m in masks_t:
+                mask_np = m.cpu().numpy()
+                mask_overlay[mask_np > 0] = [0, 1, 1, 0.6]   # Cyan RGBA
+            ax.imshow(mask_overlay)
+
+    plt.tight_layout(rect=[0, 0, 1, 0.98])
+    plt.show()
+
+
+#--------------------------------------------------------------------------------------
+# 1.2 Confidence Threshold Ablation
+
+def run_conf_threshold_ablation(image_path, cam_name, calib_data, generate_sam3_masks, processor, model, device, text_prompt="car taillight", fixed_mask=0.60):
+    """
+    Performs a visual ablation study on the object-level confidence threshold (0.1 to 0.9)
+    while keeping the pixel-level mask threshold fixed.
+
+    Args:
+        image_path (str): The file path to the raw input image.
+        cam_name (str): The specific camera identifier for undistortion.
+        calib_data (dict): The parsed calibration dictionary.
+        generate_sam3_masks (callable): The inference function pipeline.
+        processor (object): The HuggingFace processor.
+        model (object): The loaded SAM 3 model.
+        device (str/torch.device): Hardware acceleration target.
+        text_prompt (str, optional): The positive grounding prompt. Defaults to "car taillight".
+        fixed_mask (float, optional): The static mask threshold to lock in. Defaults to 0.60.
+    """
+    undistort_function = calib_data['cameras'][cam_name]['undistort_function']
+    raw_img = cv2.imread(image_path)
+    img_rgb = cv2.cvtColor(raw_img, cv2.COLOR_BGR2RGB)
+    flat_img = undistort_function(img_rgb)
+    pil_image = Image.fromarray(flat_img)
+
+    # Generate a linear sweep array from 0.1 to 0.9
+    steps = np.arange(0.1, 1.0, 0.1)
+    print("Starting Ablation Grid 2: Varying Confidence Threshold...")
+
+    # Create an ultra-tall 9x1 subplot to vertically stack the ablation results
+    fig1, axs1 = plt.subplots(9, 1, figsize=(16, 60), facecolor='white')
+    fig1.suptitle(
+        f"SAM 3 Confidence Threshold Sweep  |  mask_threshold fixed = {fixed_mask}  |  Prompt: '{text_prompt}'",
+        fontsize=13, fontweight='bold', y=1.005
+    )
+
+    # Iteratively run inference across the threshold sweep
+    for idx, c_thresh in enumerate(steps):
+        c_val = round(c_thresh, 1)
+        ax = axs1[idx]
+
+        masks_t, _ = generate_sam3_masks(
+            image_path=pil_image,
+            text_prompt=text_prompt,
+            exclude_prompt=None,
+            processor=processor, 
+            model=model, 
+            device=device,
+            conf_threshold=c_val, 
+            mask_threshold=fixed_mask
+        )
+
+        ax.imshow(pil_image)
+        ax.axis('off')
+        ax.set_title(
+            f"conf_threshold = {c_val}   |   masks found: {len(masks_t)}",
+            fontsize=11, fontweight='bold', color='#111111', pad=4
+        )
+        ax.set_facecolor('#f7f7f7')
+
+        # Render all valid masks in a uniform Magenta color to distinguish from the mask sweep
+        if len(masks_t) > 0:
+            mask_overlay = np.zeros((pil_image.size[1], pil_image.size[0], 4), dtype=np.float32)
+            for m in masks_t:
+                mask_np = m.cpu().numpy()
+                mask_overlay[mask_np > 0] = [1, 0, 1, 0.6]   # Magenta RGBA
+            ax.imshow(mask_overlay)
+
+    plt.tight_layout(rect=[0, 0, 1, 0.98])
+    plt.show()
+
+
+#--------------------------------------------------------------------------------------
+# 2 DEPTH ESTIMATION EXPERIMENTS  (DA3 vs LiDAR ground truth)
+
+def compare_raw_depth_vs_lidar(image_name, cam_name, df_cam, calib_data, depth_model, device, seq_dir):
+    """
+    Compare DA3 depth estimation against LiDAR ground truth using four scaling strategies.
+
+    Scaling strategies (one row each in the output figure):
+      1. RAW        — relative depth map (no metric calibration)
+      2. GLOBAL     — single median scale fitted over all LiDAR-visible pixels
+      3. ZONAL      — spatially-varying scale map (griddata interpolation)
+
+    Each row shows:
+      Left  — error-coloured scatter overlay on the undistorted camera frame
+              (green = accurate, red = large error, normalised 0-100 %)
+      Right — predicted depth vs true LiDAR depth scatter with ideal 1:1 line
+              and MAE in the title
+
+    Args:
+        image_name  : str   filename of the camera image, e.g. '1750164055850.jpg'
+        cam_name    : str   camera key in calib_data, e.g. 'front_right_camera'
+        df_cam      : DataFrame  camera-output CSV from model_tools_v19
+        calib_data  : dict  calibration dict (undistort functions, K, cTv, vTl)
+        depth_model : object   loaded DA3 model with .infer_image() or .inference()
+        device      : str   'cuda' or 'cpu'
+        seq_dir     : str   root folder containing per-camera image dirs and LiDAR NPZ files
+    """
+    print(f"🔬 Launching Depth Accuracy Analysis for {image_name}")
+    
+    cam_ts = int(image_name.split('.')[0])
+    frame_data = df_cam[df_cam['camera_timestamp'] == cam_ts].copy()
+    if frame_data.empty:
+        print("❌ No data for this frame.")
+        return
+        
+    master_ts = int(frame_data['timestamp'].iloc[0])
+    lidar_path = os.path.join(seq_dir, "middle_lidar", f"{master_ts}.npz")
+    cam_dir = os.path.join(seq_dir, cam_name)
+    full_image_path = os.path.join(cam_dir, image_name)
+
+    undistort_function = calib_data['cameras'][cam_name]['undistort_function']
+    raw_img = cv2.imread(full_image_path)
+    img_rgb = cv2.cvtColor(raw_img, cv2.COLOR_BGR2RGB)
+    flat_img = undistort_function(img_rgb)
+    img_h, img_w = flat_img.shape[:2]
+
+    # 1. Get LiDAR points
+    lidar_data = np.load(lidar_path)
+    pts_raw = np.vstack([lidar_data['x'], lidar_data['y'], lidar_data['z']]).T
+    pts_hom = np.hstack((pts_raw, np.ones((pts_raw.shape[0], 1))))
+    
+    vTl = np.array(calib_data['lidars']['middle_lidar']['vTl'], dtype=np.float64)
+    cam_calib = calib_data['cameras'][cam_name]
+    cTv = np.array(cam_calib['cTv'], dtype=np.float64)
+    K = np.array(cam_calib['K_undistortion'], dtype=np.float64)
+    
+    cam_points = ((cTv @ vTl) @ pts_hom.T).T
+    valid_z = cam_points[:, 2] > 0
+    cam_points = cam_points[valid_z]
+    
+    uv_points = (K @ cam_points[:, :3].T).T
+    u = uv_points[:, 0] / uv_points[:, 2]
+    v = uv_points[:, 1] / uv_points[:, 2]
+    
+    valid_uv = (u >= 0) & (u < img_w) & (v >= 0) & (v < img_h)
+    u_valid, v_valid = u[valid_uv].astype(int), v[valid_uv].astype(int)
+    true_z = cam_points[valid_uv, 2]
+
+    # 2. Get DA3 Raw Depth
+    with torch.no_grad():
+        if hasattr(depth_model, 'infer_image'):
+            raw_depth = depth_model.infer_image(flat_img)
+        elif hasattr(depth_model, 'inference'):
+            pred = depth_model.inference([flat_img])
+            raw_depth = pred.depth[0] if hasattr(pred, 'depth') else pred[0]
+            
+    if raw_depth.shape[:2] != (img_h, img_w):
+        disparity = cv2.resize(raw_depth, (img_w, img_h), interpolation=cv2.INTER_CUBIC)
+    else:
+        disparity = raw_depth
+
+    # 3. Apply a single Global Scale
+    disp_sampled = disparity[v_valid, u_valid]
+    valid_disp = disp_sampled > 1e-6
+    true_z = true_z[valid_disp]
+    disp_sampled = disp_sampled[valid_disp]
+    u_val = u_valid[valid_disp]
+    v_val = v_valid[valid_disp]
+    
+    global_scale = np.median(true_z / np.clip(disp_sampled, 1e-6, None))
+    global_metric_depth = global_scale * disparity
+    predicted_z_global = global_metric_depth[v_val, u_val]
+    
+    # 4. Apply Zonal Scale (Griddata Interpolation)
+    sparse_scales = true_z / np.clip(disp_sampled, 1e-6, None)
+    from scipy.interpolate import griddata
+    grid_x, grid_y = np.meshgrid(np.arange(img_w), np.arange(img_h))
+    points = np.vstack((u_val, v_val)).T
+    
+    zonal_scale_map = griddata(
+        points, sparse_scales, (grid_x, grid_y), 
+        method='linear', fill_value=global_scale
+    )
+    if np.any(np.isnan(zonal_scale_map)):
+        zonal_scale_map = griddata(points, sparse_scales, (grid_x, grid_y), method='nearest', fill_value=global_scale)
+        
+    zonal_metric_depth = zonal_scale_map * disparity
+    predicted_z_zonal = zonal_metric_depth[v_val, u_val]
+    
+    # 4.5 Apply Global Scale + Shift (Using f_x from Camera Projection Matrix)
+    f_x = K[0, 0]
+    # Solve: f_x / True_Z = s * disparity + t
+    s, t = np.polyfit(disp_sampled, f_x / true_z, 1)
+    
+    # Apply to entire map
+    global_shift_depth = f_x / (s * np.clip(disparity, 1e-6, None) + t)
+    # Prevent negative depths if shift is large
+    global_shift_depth = np.clip(global_shift_depth, 0.1, 200.0)
+    predicted_z_shift = global_shift_depth[v_val, u_val]
+    
+    # 5. Calculate Errors
+    raw_depth = 1.0 / disp_sampled
+    error_pct_raw = (np.abs(raw_depth - true_z) / true_z) * 100
+    mae_raw = np.mean(np.abs(raw_depth - true_z))
+    
+    error_pct_global = (np.abs(predicted_z_global - true_z) / true_z) * 100
+    mae_global = np.mean(np.abs(predicted_z_global - true_z))
+    
+    error_pct_shift = (np.abs(predicted_z_shift - true_z) / true_z) * 100
+    mae_shift = np.mean(np.abs(predicted_z_shift - true_z))
+    
+    error_pct_zonal = (np.abs(predicted_z_zonal - true_z) / true_z) * 100
+    mae_zonal = np.mean(np.abs(predicted_z_zonal - true_z))
+    
+    # ── Shared style constants ────────────────────────────────────────────────
+    TXT       = '#111111'
+    GRID_KW   = dict(linestyle='--', color='#dddddd', alpha=0.7)
+    SCATTER_S = 4
+    lim_z     = max(true_z) * 1.05   # common axis limit for all scatter plots
+
+    def _style_scatter(ax, xlabel='True Depth (m)', ylabel='Predicted Depth (m)'):
+        """Apply uniform style to a predicted-vs-true scatter axis."""
+        ax.set_facecolor('#f7f7f7')
+        ax.set_xlabel(xlabel, color=TXT, fontsize=9)
+        ax.set_ylabel(ylabel, color=TXT, fontsize=9)
+        ax.set_xlim(0, lim_z); ax.set_ylim(0, lim_z)
+        ax.grid(**GRID_KW)
+        ax.tick_params(labelsize=8)
+        # Ideal 1:1 line
+        ax.plot([0, lim_z], [0, lim_z], color='#cc0000', lw=1.8,
+                linestyle='--', label='ideal (y=x)')
+        ax.spines['top'].set_visible(False)
+        ax.spines['right'].set_visible(False)
+
+    # ── Figure layout ─────────────────────────────────────────────────────────
+    # 3 rows × 2 columns:
+    #   col 0 — error-coloured overlay on camera frame (RdYlGn: green=good, red=bad)
+    #   col 1 — predicted vs true scatter with 1:1 ideal line + MAE
+    # Row 0 — RAW disparity map (left)
+    # Row 1 — GLOBAL median scale error
+    # Row 2 — ZONAL scale error
+    fig, axs = plt.subplots(3, 2, figsize=(24, 24), facecolor='white')
+    fig.suptitle(
+        f"Depth Fusion Experiment — DA3 vs LiDAR  |  {cam_name}  |  {image_name}\n"
+        f"Colour scale: green = low error, red = high error (0–100 %)",
+        color=TXT, fontsize=13, fontweight='bold', y=1.005
+    )
+
+    # ── Row 0: RAW disparity map ───────────────────
+    axs[0, 0].remove()
+    axs[0, 1].remove()
+    gs = axs[0, 0].get_gridspec()
+    ax = fig.add_subplot(gs[0, :])
+    
+    im0 = ax.imshow(disparity, cmap='turbo')
+    ax.set_title('RAW DA3 Disparity Map  (relative, no metric calibration)',
+                 fontsize=11, fontweight='bold', color=TXT)
+    plt.colorbar(im0, ax=ax, label='Relative disparity')
+    ax.axis('off')
+
+    # ── Row 1: GLOBAL median scale ───────────────────────────────────────────────────
+    ax = axs[1, 0]
+    ax.imshow(flat_img)
+    sc = ax.scatter(u_val, v_val, c=error_pct_global, cmap='RdYlGn_r',
+                    s=SCATTER_S, alpha=0.85, vmin=0, vmax=100)
+    ax.set_title(f'GLOBAL Median Scale  |  Error overlay  (MAE = {mae_global:.2f} m)',
+                 fontsize=11, fontweight='bold', color=TXT)
+    plt.colorbar(sc, ax=ax, label='Absolute error (%)', shrink=0.9)
+    ax.axis('off')
+
+    ax = axs[1, 1]
+    ax.scatter(true_z, predicted_z_global, s=SCATTER_S, alpha=0.30, color='#2255cc')
+    _style_scatter(ax)
+    ax.set_title(f'GLOBAL Median Scale Accuracy  |  MAE = {mae_global:.2f} m',
+                 fontsize=11, fontweight='bold', color=TXT)
+
+    # ── Row 2: ZONAL scale (spatially-varying interpolated map) ──────────────
+    ax = axs[2, 0]
+    ax.imshow(flat_img)
+    sc = ax.scatter(u_val, v_val, c=error_pct_zonal, cmap='RdYlGn_r',
+                    s=SCATTER_S, alpha=0.85, vmin=0, vmax=100)
+    ax.set_title(f'ZONAL Scale  |  Error overlay  (MAE = {mae_zonal:.2f} m)',
+                 fontsize=11, fontweight='bold', color=TXT)
+    plt.colorbar(sc, ax=ax, label='Absolute error (%)', shrink=0.9)
+    ax.axis('off')
+
+    ax = axs[2, 1]
+    ax.scatter(true_z, predicted_z_zonal, s=SCATTER_S, alpha=0.30, color='#007700')
+    _style_scatter(ax)
+    ax.set_title(f'ZONAL Scale Accuracy  |  MAE = {mae_zonal:.2f} m',
+                 fontsize=11, fontweight='bold', color=TXT)
+
+    plt.tight_layout()
+    plt.show()
+
+
+#--------------------------------------------------------------------------------------
+# 3 ASSOCIATION EXPERIMENTS (Tracking & Depth Matching)
+
+def visualize_final_dataframe_per_mask(df_frame, image_path, calib_data):
+    """
+    Renders a 3-panel visual dashboard (Candidates, Winner, and 3D Bird's Eye View) 
+    for every identified indicator mask in a specific dataframe.
+
+    This function reconstructs the object association pipeline by reverse-engineering 
+    the bounding box intersections and 3D centroid mapping, allowing for visual 
+    validation of the algorithm's indicator assignment logic.
+
+    Args:
+        df_frame (pd.DataFrame): The dataframe containing frame-level tracking and indicator data.
+        image_path (str): The file path to the raw input image.
+        calib_data (dict): The parsed calibration dictionary for camera undistortion.
+    """
+    raw_img = cv2.imread(image_path)
+    if raw_img is None:
+        print(f"❌ Error: Could not load image at {image_path}")
+        return
+
+    # Undistort the image to ensure the plotted 3D points align geometrically with the 2D pixels
+    img_rgb = cv2.cvtColor(raw_img, cv2.COLOR_BGR2RGB)
+    cam_name = df_frame['camera'].iloc[0]
+    undistort_function = calib_data['cameras'][cam_name]['undistort_function']
+    flat_img = undistort_function(img_rgb)
+    img_h, img_w = flat_img.shape[:2]
+
+    masks_dict = {}
+
+    # Pass 1: Seed Centroids from Generic Associated Masks
+    # First, collect all segmented masks that were successfully associated with 
+    # ANY vehicle, even if their final indicator state wasn't finalized.
+    for _, row in df_frame.iterrows():
+        assoc_str = row.get('associated_masks', '[]')
+        if pd.isna(assoc_str):
+            continue
+            
+        try:
+            cands = ast.literal_eval(str(assoc_str))
+            for cand in cands:
+                m_idx = cand.get('mask_idx')
+                
+                # Initialize a master record for this unique mask
+                if m_idx is not None and m_idx not in masks_dict:
+                    masks_dict[m_idx] = {
+                        'mask_idx':    m_idx,
+                        'cx':          cand.get('cx'),
+                        'cy':          cand.get('cy'),
+                        'cx_3d':       cand.get('cx_3d'),
+                        'cy_3d':       cand.get('cy_3d'),
+                        'state_tag':   cand.get('state_tag', -1),
+                        'candidates':  [],
+                        'winner':      None,
+                        'winner_side': None,
+                    }
+        except Exception:
+            pass
+
+    # Pass 2: Assign Winners & Extract High-Precision 3D Data
+    # Second, scan the specific indicator columns (e.g., 'rear_left_indicator'). 
+    # If a mask made it into one of these columns, it is the official "Winner".
+    for _, row in df_frame.iterrows():
+        for side, col in [
+            ('REAR_LEFT',   'rear_left_indicator'),
+            ('REAR_RIGHT',  'rear_right_indicator'),
+            ('FRONT_LEFT',  'front_left_indicator'),
+            ('FRONT_RIGHT', 'front_right_indicator'),
+        ]:
+            raw_val = row.get(col, None)
+            if raw_val is None or (isinstance(raw_val, float) and pd.isna(raw_val)):
+                continue
+                
+            raw_str = str(raw_val).strip()
+            if raw_str in ('None', 'nan', ''):
+                continue
+                
+            try:
+                ind = ast.literal_eval(raw_str)
+                m_idx = ind.get('mask_idx')
+                if m_idx is None:
+                    continue
+
+                # Seed if not present (catches masks that skipped Pass 1)
+                if m_idx not in masks_dict:
+                    masks_dict[m_idx] = {
+                        'mask_idx':    m_idx,
+                        'cx':          ind.get('mask_cx'),
+                        'cy':          ind.get('mask_cy'),
+                        'cx_3d':       ind.get('cx_3d'),
+                        'cy_3d':       ind.get('cy_3d'),
+                        'state_tag':   ind.get('state_tag', -1),
+                        'candidates':  [],
+                        'winner':      None,
+                        'winner_side': None,
+                    }
+
+                m = masks_dict[m_idx]
+                
+                # Overwrite 3D coordinates from the specialized indicator dictionary, 
+                # as these are generated post-depth-fusion and are highly precise.
+                if ind.get('cx_3d') is not None:  m['cx_3d'] = ind.get('cx_3d')
+                if ind.get('cy_3d') is not None:  m['cy_3d'] = ind.get('cy_3d')
+                if m['cx'] is None:               m['cx']    = ind.get('mask_cx')
+                if m['cy'] is None:               m['cy']    = ind.get('mask_cy')
+                
+                # Always keep the most confident state tag (1: Active > 0: Inactive > -1: Unknown)
+                if ind.get('state_tag', -1) > m['state_tag']:
+                    m['state_tag'] = ind.get('state_tag', -1)
+
+                # Lock in the winner
+                m['winner']      = row
+                m['winner_side'] = side
+
+            except Exception:
+                pass
+
+    # Pass 3: Strict Dynamic Candidate Backtracking
+    # Geometric verification: Find every vehicle in the frame whose bounding box 
+    # spatially encapsulated this mask's 2D centroid.
+    for m_idx, m_data in masks_dict.items():
+        m_cx, m_cy = m_data['cx'], m_data['cy']
+        if m_cx is None or m_cy is None:
+            continue
+
+        for _, row in df_frame.iterrows():
+            car_pts = []
+            
+            # Reconstruct the 2D bounding polygon from corner points
+            for c_col in ['front_corners_2d', 'rear_corners_2d']:
+                c_str = row.get(c_col, None)
+                if type(c_str) is float or c_str is None:
+                    continue
+                try:
+                    pts = (np.array(ast.literal_eval(c_str))
+                           if isinstance(c_str, str) else np.array(c_str))
+                    if len(pts) > 0:
+                        car_pts.extend(pts)
+                except Exception:
+                    pass
+
+            if not car_pts:
+                continue
+
+            car_pts = np.array(car_pts)
+            x_min, y_min = np.min(car_pts, axis=0)
+            x_max, y_max = np.max(car_pts, axis=0)
+
+            # If the mask centroid is inside this vehicle's polygon, it is a valid candidate
+            if x_min <= m_cx <= x_max and y_min <= m_cy <= y_max:
+                already_added = any(int(c['track_id']) == int(row['track_id']) for c in m_data['candidates'])
+                if not already_added:
+                    m_data['candidates'].append(row)
+
+    # Pass 4: Render the 3-Panel Dashboard Per Mask
+    for m_idx, m_data in masks_dict.items():
+        m_cx, m_cy = m_data['cx'], m_data['cy']
+
+        all_pts    = []
+        cand_boxes = []
+
+        # Collect bounding boxes for all valid candidates to determine the necessary image crop
+        for cand_row in m_data['candidates']:
+            c_track_id = int(cand_row['track_id'])
+            cand_pts   = []
+
+            for c_col in ['front_corners_2d', 'rear_corners_2d']:
+                c_str = cand_row.get(c_col, None)
+                if type(c_str) is float or c_str is None:
+                    continue
+                try:
+                    pts = (np.array(ast.literal_eval(c_str))
+                           if isinstance(c_str, str) else np.array(c_str))
+                    if len(pts) > 0:
+                        # Prevent out-of-bounds drawing
+                        pts[:, 0] = np.clip(pts[:, 0], 0, img_w - 1)
+                        pts[:, 1] = np.clip(pts[:, 1], 0, img_h - 1)
+                        cand_pts.extend(pts)
+                        all_pts.extend(pts)
+                except Exception:
+                    pass
+
+            if cand_pts:
+                cand_pts = np.array(cand_pts)
+                c_xmin, c_ymin = np.min(cand_pts, axis=0).astype(int)
+                c_xmax, c_ymax = np.max(cand_pts, axis=0).astype(int)
+                cand_boxes.append({
+                    'track_id': c_track_id, 'row': cand_row,
+                    'xmin': c_xmin, 'ymin': c_ymin,
+                    'xmax': c_xmax, 'ymax': c_ymax,
+                })
+
+        if not cand_boxes:
+            continue
+
+        # Calculate a tight dynamic crop around the candidates + mask with an 80px pad
+        all_pts = np.array(all_pts)
+        x_min, y_min = np.min(all_pts, axis=0).astype(int)
+        x_max, y_max = np.max(all_pts, axis=0).astype(int)
+
+        if m_cx is not None:
+            x_min, x_max = min(x_min, int(m_cx)), max(x_max, int(m_cx))
+        if m_cy is not None:
+            y_min, y_max = min(y_min, int(m_cy)), max(y_max, int(m_cy))
+
+        pad = 80
+        x1 = max(0,     x_min - pad);  y1 = max(0,     y_min - pad)
+        x2 = min(img_w, x_max + pad);  y2 = min(img_h, y_max + pad)
+
+        crop_img = flat_img[y1:y2, x1:x2]
+        if crop_img.size == 0:
+            continue
+
+        winner = m_data['winner']
+        cx3d = m_data['cx_3d']
+        cy3d = m_data['cy_3d']
+        state_tag = m_data['state_tag']
+
+        # Determine the source of the 3D depth for logging
+        if cx3d is not None and cy3d is not None and pd.notna(cx3d) and pd.notna(cy3d):
+            depth_val = np.sqrt(float(cx3d)**2 + float(cy3d)**2)
+            tag_str = "(3D Success)" if state_tag == 1 else "(2D Fallback)"
+            plot_cx3d = float(cx3d)
+            plot_cy3d = float(cy3d)
+        elif winner is not None and pd.notna(winner.get('x_3d')) and pd.notna(winner.get('y_3d')):
+            plot_cx3d = float(winner['x_3d'])
+            plot_cy3d = float(winner['y_3d'])
+            depth_val = np.sqrt(plot_cx3d**2 + plot_cy3d**2)
+            tag_str = "(Approx — vehicle centre)"
+        else:
+            plot_cx3d = None
+            plot_cy3d = None
+            depth_val = 0.0
+            tag_str = "(No 3D data)"
+
+        # Initialize the 3-panel plotting figure
+        fig, (ax_cand, ax_fin, ax_bev) = plt.subplots(1, 3, figsize=(24, 6))
+        fig.suptitle(
+            f"Mask ID: {m_idx}  |  "
+            f"STRICT Contained By {len(cand_boxes)} Vehicles  |  "
+            f"Est. Mask Depth: {depth_val:.1f} m",
+            fontweight='bold', fontsize=16
+        )
+
+        # Panel 1: Target Candidates (2D Image Overlay)
+        ax_cand.imshow(crop_img)
+        ax_cand.set_title(f"Target Candidates ({len(cand_boxes)})", fontsize=12)
+        ax_cand.axis('off')
+
+        for box in cand_boxes:
+            bw = box['xmax'] - box['xmin']
+            bh = box['ymax'] - box['ymin']
+            rect = patches.Rectangle(
+                (box['xmin'] - x1, box['ymin'] - y1), bw, bh,
+                linewidth=2, edgecolor='cyan', facecolor='none', linestyle='dashed')
+            ax_cand.add_patch(rect)
+            ax_cand.text(
+                box['xmin'] - x1, max(0, box['ymin'] - y1 - 10),
+                f"Target ID: {box['track_id']}",
+                color='cyan', weight='bold',
+                bbox=dict(facecolor='black', alpha=0.6, edgecolor='none'))
+
+        if m_cx is not None and m_cy is not None:
+            mcx_crop, mcy_crop = m_cx - x1, m_cy - y1
+            ax_cand.plot(mcx_crop, mcy_crop, 'w+', markersize=14, markeredgewidth=3)
+            ax_cand.text(
+                mcx_crop + 10, mcy_crop, f"Mask {m_idx}", color='white', weight='bold',
+                bbox=dict(facecolor='black', alpha=0.6, edgecolor='none', pad=2))
+
+        # Panel 2: Final Associated Winner (2D Image Overlay)
+        ax_fin.imshow(crop_img)
+        ax_fin.set_title("Final Associated Vehicle", fontsize=12)
+        ax_fin.axis('off')
+
+        if winner is not None:
+            w_tid = int(winner['track_id'])
+            w_box = next((b for b in cand_boxes if b['track_id'] == w_tid), None)
+
+            if w_box:
+                bw = w_box['xmax'] - w_box['xmin']
+                bh = w_box['ymax'] - w_box['ymin']
+                rect = patches.Rectangle(
+                    (w_box['xmin'] - x1, w_box['ymin'] - y1), bw, bh,
+                    linewidth=3, edgecolor='#00FF00', facecolor='none')
+                ax_fin.add_patch(rect)
+                ax_fin.text(
+                    w_box['xmin'] - x1, max(0, w_box['ymin'] - y1 - 10),
+                    f"WINNER ID: {w_tid}",
+                    color='#00FF00', weight='bold',
+                    bbox=dict(facecolor='black', alpha=0.6, edgecolor='none'))
+
+            # Color code based on the physical side of the vehicle
+            m_color = 'red'
+            if m_data['winner_side'] is not None:
+                side = m_data['winner_side']
+                if 'LEFT' in side:   m_color = 'gold'
+                elif 'RIGHT' in side: m_color = 'orange'
+
+            if m_cx is not None and m_cy is not None:
+                mcx_crop, mcy_crop = m_cx - x1, m_cy - y1
+                ax_fin.plot(mcx_crop, mcy_crop, marker='*', color=m_color, markersize=18, markeredgecolor='black')
+                ax_fin.text(
+                    mcx_crop + 15, mcy_crop,
+                    f"{m_data['winner_side']} INDICATOR",
+                    color=m_color, weight='bold',
+                    bbox=dict(facecolor='black', alpha=0.7, edgecolor='none'))
+        else:
+            # Explicit warning if no vehicle claimed the mask
+            ax_fin.text(0.5, 0.5, "NO WINNER", color='red', fontsize=20, weight='bold', ha='center', va='center', transform=ax_fin.transAxes)
+            if m_cx is not None and m_cy is not None:
+                ax_fin.plot(m_cx - x1, m_cy - y1, 'rX', markersize=14)
+
+        # Panel 3: Bird's Eye View (3D X-Y Plane)
+        ax_bev.set_title("3D Bird's Eye View (X-Y Plane)", fontsize=12)
+        ax_bev.grid(True, linestyle='--', alpha=0.5)
+        ax_bev.set_xlabel("Lateral X (meters)")
+        ax_bev.set_ylabel("Longitudinal Y (meters)")
+        
+        # Plot Ego-Vehicle at Origin (0,0)
+        ax_bev.plot(0, 0, marker='^', color='black', markersize=15, label='Ego Vehicle')
+
+        # Project Candidate Vehicles into 3D space
+        for box in cand_boxes:
+            c_row = box['row']
+            c_tid = box['track_id']
+
+            if pd.notna(c_row.get('x_3d')) and pd.notna(c_row.get('yaw_3d')):
+                V_x, V_y = c_row['x_3d'], c_row['y_3d']
+                yaw = c_row['yaw_3d']
+                W   = c_row.get('width_3d',  2.0)
+                L   = c_row.get('length_3d', 5.0)
+
+                # Generate bounding box corners relative to vehicle center
+                c_x = [-W/2,  W/2,  W/2, -W/2, -W/2]
+                c_y = [ L/2,  L/2, -L/2, -L/2,  L/2]
+
+                # Apply yaw rotation and global translation
+                box_pts = []
+                for bx, by in zip(c_x, c_y):
+                    rx = np.cos(yaw) * bx - np.sin(yaw) * by
+                    ry = np.sin(yaw) * bx + np.cos(yaw) * by
+                    box_pts.append([V_x + rx, V_y + ry])
+                box_pts = np.array(box_pts)
+
+                # Differentiate visually between the Winner and Losers
+                is_winner = (winner is not None and c_tid == int(winner['track_id']))
+                b_color  = '#00FF00' if is_winner else 'cyan'
+                l_width  = 3        if is_winner else 1
+                l_style  = '-'      if is_winner else '--'
+                b_label  = (f"Winner ID: {c_tid}" if is_winner else f"Candidate ID: {c_tid}")
+
+                ax_bev.plot(box_pts[:, 0], box_pts[:, 1], color=b_color, linewidth=l_width, linestyle=l_style, label=b_label)
+
+        # Plot Mask 3D Centroid
+        if plot_cx3d is not None and plot_cy3d is not None:
+            winner_side = m_data['winner_side']
+            m_color = 'red'
+            if winner_side is not None:
+                if 'LEFT' in winner_side:    m_color = 'gold'
+                elif 'RIGHT' in winner_side: m_color = 'orange'
+                
+            ax_bev.plot(plot_cx3d, plot_cy3d, marker='*', color=m_color, markersize=16, markeredgecolor='black', linestyle='None', label=f"Mask {m_idx} {tag_str} [{winner_side}]")
+        else:
+            ax_bev.text(0.5, 0.05, f"Mask {m_idx}: No 3D data", color='red', ha='center', transform=ax_bev.transAxes, fontsize=9)
+
+        ax_bev.set_aspect('equal', adjustable='datalim')
+        
+        # Deduplicate Legend
+        handles, labels = ax_bev.get_legend_handles_labels()
+        by_label = dict(zip(labels, handles))
+        ax_bev.legend(by_label.values(), by_label.keys(), loc='upper right')
+
+        plt.tight_layout()
+        plt.show()
+
+
+#--------------------------------------------------------------------------------------
+# 4 CIELAB COLOR FILTER EXPERIMENTS
+
 # SHARED CONSTANTS  (ideal amber point — do not change)
-# ─────────────────────────────────────────────────────────────────────────────
 IDEAL_L, IDEAL_A, IDEAL_B = 205, 153, 208
 W_L, W_A, W_B             = 1.0, 1.0, 1.0
 
-
-# ─────────────────────────────────────────────────────────────────────────────
-# PRIVATE HELPERS
-# ─────────────────────────────────────────────────────────────────────────────
+# HELPER FUNCTIONS
 
 def _load_data(image_path, mask_path, mask_idx, cam_name,
                calib_data, expansion_ratio, zoom_pad, context_mult):
@@ -222,13 +1060,8 @@ def _draw_color_ax(ax, mode, bg_img, scatter_x, scatter_y, scatter_rgb,
     for sp in ax.spines.values(): sp.set_edgecolor('#aaa'); sp.set_linewidth(1.5)
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# PUBLIC FUNCTIONS
-# ─────────────────────────────────────────────────────────────────────────────
-
-# =============================================================================
-# BLINKING EXPERIMENTS (Color & Frequency Filters)
-# =============================================================================
+#--------------------------------------------------------------------------------------
+# 4.1 MAX_DIST SWEEP EXPERIMENT
 
 def run_max_dist_sweep(
     image_path,
@@ -243,26 +1076,26 @@ def run_max_dist_sweep(
     context_mult    = 2.5,
 ):
     """
-    Experiment A2 — MAX_DIST sweep (B_MIN fixed).
+    Experiment — MAX_DIST sweep (B_MIN fixed).
 
     One row per MAX_DIST value, 3 columns per row:
       Col 0 : indicator cutout  (green=amber, blue=fail B_MIN, red=fail distance)
       Col 1 : L* vs b* CIELAB plane with acceptance boundary + pixel scatter
       Col 2 : a* vs b* CIELAB plane with acceptance boundary + pixel scatter
 
-    Parameters
-    ----------
-    image_path       : str   path to the camera image
-    mask_path        : str   path to the NPZ mask file
-    mask_idx         : int   key inside the NPZ (e.g. 1)
-    cam_name         : str   camera name for undistort_function lookup
-    calib_data       : dict  calibration dict with undistort functions
-    fixed_b_min      : int   B* floor held constant (default 135)
-    max_dist_values  : list  3 ellipsoid radii to sweep (default [50, 80, 120])
-    expansion_ratio  : float vertical mask dilation (0 = exact SAM mask)
-    zoom_pad         : int   pixel padding around tight mask crop
-    context_mult     : float context window size relative to mask bounding box
+    Args:
+        image_path       : str   path to the camera image
+        mask_path        : str   path to the NPZ mask file
+        mask_idx         : int   key inside the NPZ (e.g. 1)
+        cam_name         : str   camera name for undistort_function lookup
+        calib_data       : dict  calibration dict with undistort functions
+        fixed_b_min      : int   B* floor held constant (default 135)
+        max_dist_values  : list  3 ellipsoid radii to sweep (default [50, 80, 120])
+        expansion_ratio  : float vertical mask dilation (0 = exact SAM mask)
+        zoom_pad         : int   pixel padding around tight mask crop
+        context_mult     : float context window size relative to mask bounding box
     """
+
     TXT = '#111111'
     (img_rgb, pixels_rgb, L_vals, A_vals, B_vals, scatter_rgb,
      x0, y0, x1, y1, cx_local, cy_local, crop_h, crop_w,
@@ -308,6 +1141,9 @@ def run_max_dist_sweep(
     plt.show()
 
 
+#--------------------------------------------------------------------------------------
+# 4.2 B_MIN SWEEP EXPERIMENT
+
 def run_bmin_sweep(
     image_path,
     mask_path,
@@ -321,26 +1157,26 @@ def run_bmin_sweep(
     context_mult    = 2.5,
 ):
     """
-    Experiment A3 — B_MIN sweep (MAX_DIST fixed).
+    Experiment — B_MIN sweep (MAX_DIST fixed).
 
     One row per B_MIN value, 3 columns per row:
       Col 0 : indicator cutout  (green=amber, blue=fail B_MIN, red=fail distance)
       Col 1 : L* vs b* CIELAB plane with acceptance boundary + pixel scatter
       Col 2 : a* vs b* CIELAB plane with acceptance boundary + pixel scatter
 
-    Parameters
-    ----------
-    image_path       : str   path to the camera image
-    mask_path        : str   path to the NPZ mask file
-    mask_idx         : int   key inside the NPZ (e.g. 1)
-    cam_name         : str   camera name for undistort_function lookup
-    calib_data       : dict  calibration dict with undistort functions
-    fixed_max_dist   : int   ellipsoid radius held constant (default 80)
-    b_min_values     : list  3 B* floor values to sweep (0 = disabled)
-    expansion_ratio  : float vertical mask dilation (0 = exact SAM mask)
-    zoom_pad         : int   pixel padding around tight mask crop
-    context_mult     : float context window size relative to mask bounding box
+    Args:
+        image_path       : str   path to the camera image
+        mask_path        : str   path to the NPZ mask file
+        mask_idx         : int   key inside the NPZ (e.g. 1)
+        cam_name         : str   camera name for undistort_function lookup
+        calib_data       : dict  calibration dict with undistort functions
+        fixed_max_dist   : int   ellipsoid radius held constant (default 80)
+        b_min_values     : list  3 B* floor values to sweep (0 = disabled)
+        expansion_ratio  : float vertical mask dilation (0 = exact SAM mask)
+        zoom_pad         : int   pixel padding around tight mask crop
+        context_mult     : float context window size relative to mask bounding box
     """
+
     TXT = '#111111'
     (img_rgb, pixels_rgb, L_vals, A_vals, B_vals, scatter_rgb,
      x0, y0, x1, y1, cx_local, cy_local, crop_h, crop_w,
@@ -391,559 +1227,12 @@ def run_bmin_sweep(
         color=TXT, fontsize=13, fontweight='bold')
     plt.show()
 
-import ast
-import pandas as pd
-import matplotlib.patches as patches
 
-# =============================================================================
-# ASSOCIATION EXPERIMENTS (Tracking & Depth Matching)
-# =============================================================================
 
-def visualize_final_dataframe_per_mask(df_frame, image_path, calib_data):
-    raw_img = cv2.imread(image_path)
-    if raw_img is None:
-        print(f"❌ Error: Could not load image at {image_path}")
-        return
+#--------------------------------------------------------------------------------------
+# 5 BLINK DETECTION EXPERIMENTS
 
-    img_rgb = cv2.cvtColor(raw_img, cv2.COLOR_BGR2RGB)
-    cam_name = df_frame['camera'].iloc[0]
-    undistort_function = calib_data['cameras'][cam_name]['undistort_function']
-    flat_img = undistort_function(img_rgb)
-    img_h, img_w = flat_img.shape[:2]
-
-    masks_dict = {}
-
-    # ── Pass 1: seed centroids from associated_masks ──────────────────────
-    for _, row in df_frame.iterrows():
-        assoc_str = row.get('associated_masks', '[]')
-        if pd.isna(assoc_str):
-            continue
-        try:
-            cands = ast.literal_eval(str(assoc_str))
-            for cand in cands:
-                m_idx = cand.get('mask_idx')
-                if m_idx is not None and m_idx not in masks_dict:
-                    masks_dict[m_idx] = {
-                        'mask_idx':    m_idx,
-                        'cx':          cand.get('cx'),
-                        'cy':          cand.get('cy'),
-                        'cx_3d':       cand.get('cx_3d'),
-                        'cy_3d':       cand.get('cy_3d'),
-                        'state_tag':   cand.get('state_tag', -1),
-                        'candidates':  [],
-                        'winner':      None,
-                        'winner_side': None,
-                    }
-        except Exception:
-            pass
-
-    # ── Pass 2: assign winners + always capture 3D from indicator cols ──────
-    for _, row in df_frame.iterrows():
-        for side, col in [
-            ('REAR_LEFT',   'rear_left_indicator'),
-            ('REAR_RIGHT',  'rear_right_indicator'),
-            ('FRONT_LEFT',  'front_left_indicator'),
-            ('FRONT_RIGHT', 'front_right_indicator'),
-        ]:
-            raw_val = row.get(col, None)
-            if raw_val is None or (isinstance(raw_val, float) and pd.isna(raw_val)):
-                continue
-            raw_str = str(raw_val).strip()
-            if raw_str in ('None', 'nan', ''):
-                continue
-            try:
-                ind = ast.literal_eval(raw_str)
-                m_idx = ind.get('mask_idx')
-                if m_idx is None:
-                    continue
-
-                # Seed if not present
-                if m_idx not in masks_dict:
-                    masks_dict[m_idx] = {
-                        'mask_idx':    m_idx,
-                        'cx':          ind.get('mask_cx'),
-                        'cy':          ind.get('mask_cy'),
-                        'cx_3d':       ind.get('cx_3d'),
-                        'cy_3d':       ind.get('cy_3d'),
-                        'state_tag':   ind.get('state_tag', -1),
-                        'candidates':  [],
-                        'winner':      None,
-                        'winner_side': None,
-                    }
-
-                m = masks_dict[m_idx]
-                # Always overwrite 3D coords from indicator — they are the most precise
-                if ind.get('cx_3d') is not None:  m['cx_3d'] = ind.get('cx_3d')
-                if ind.get('cy_3d') is not None:  m['cy_3d'] = ind.get('cy_3d')
-                if m['cx'] is None:               m['cx']    = ind.get('mask_cx')
-                if m['cy'] is None:               m['cy']    = ind.get('mask_cy')
-                # state_tag: keep the best (1 > 0 > -1)
-                if ind.get('state_tag', -1) > m['state_tag']:
-                    m['state_tag'] = ind.get('state_tag', -1)
-
-                m['winner']      = row
-                m['winner_side'] = side
-
-            except Exception:
-                pass
-
-    # STRICT DYNAMIC CANDIDATE BACKTRACKING
-    for m_idx, m_data in masks_dict.items():
-        m_cx, m_cy = m_data['cx'], m_data['cy']
-        if m_cx is None or m_cy is None:
-            continue
-
-        for _, row in df_frame.iterrows():
-            car_pts = []
-            for c_col in ['front_corners_2d', 'rear_corners_2d']:
-                c_str = row.get(c_col, None)
-                if type(c_str) is float or c_str is None:
-                    continue
-                try:
-                    pts = (np.array(ast.literal_eval(c_str))
-                           if isinstance(c_str, str) else np.array(c_str))
-                    if len(pts) > 0:
-                        car_pts.extend(pts)
-                except Exception:
-                    pass
-
-            if not car_pts:
-                continue
-
-            car_pts = np.array(car_pts)
-            x_min, y_min = np.min(car_pts, axis=0)
-            x_max, y_max = np.max(car_pts, axis=0)
-
-            if x_min <= m_cx <= x_max and y_min <= m_cy <= y_max:
-                already = any(int(c['track_id']) == int(row['track_id'])
-                              for c in m_data['candidates'])
-                if not already:
-                    m_data['candidates'].append(row)
-
-    # PLOT DASHBOARD PER MASK
-    for m_idx, m_data in masks_dict.items():
-        m_cx, m_cy = m_data['cx'], m_data['cy']
-
-        all_pts    = []
-        cand_boxes = []
-
-        for cand_row in m_data['candidates']:
-            c_track_id = int(cand_row['track_id'])
-            cand_pts   = []
-
-            for c_col in ['front_corners_2d', 'rear_corners_2d']:
-                c_str = cand_row.get(c_col, None)
-                if type(c_str) is float or c_str is None:
-                    continue
-                try:
-                    pts = (np.array(ast.literal_eval(c_str))
-                           if isinstance(c_str, str) else np.array(c_str))
-                    if len(pts) > 0:
-                        pts[:, 0] = np.clip(pts[:, 0], 0, img_w - 1)
-                        pts[:, 1] = np.clip(pts[:, 1], 0, img_h - 1)
-                        cand_pts.extend(pts)
-                        all_pts.extend(pts)
-                except Exception:
-                    pass
-
-            if cand_pts:
-                cand_pts = np.array(cand_pts)
-                c_xmin, c_ymin = np.min(cand_pts, axis=0).astype(int)
-                c_xmax, c_ymax = np.max(cand_pts, axis=0).astype(int)
-                cand_boxes.append({
-                    'track_id': c_track_id, 'row': cand_row,
-                    'xmin': c_xmin, 'ymin': c_ymin,
-                    'xmax': c_xmax, 'ymax': c_ymax,
-                })
-
-        if not cand_boxes:
-            continue
-
-        all_pts = np.array(all_pts)
-        x_min, y_min = np.min(all_pts, axis=0).astype(int)
-        x_max, y_max = np.max(all_pts, axis=0).astype(int)
-
-        if m_cx is not None:
-            x_min, x_max = min(x_min, int(m_cx)), max(x_max, int(m_cx))
-        if m_cy is not None:
-            y_min, y_max = min(y_min, int(m_cy)), max(y_max, int(m_cy))
-
-        pad = 80
-        x1 = max(0,     x_min - pad);  y1 = max(0,     y_min - pad)
-        x2 = min(img_w, x_max + pad);  y2 = min(img_h, y_max + pad)
-
-        crop_img = flat_img[y1:y2, x1:x2]
-        if crop_img.size == 0:
-            continue
-
-        winner = m_data['winner']
-        cx3d      = m_data['cx_3d']
-        cy3d      = m_data['cy_3d']
-        state_tag = m_data['state_tag']
-
-        # depth from mask 3D centroid if available, else from winner vehicle position
-        if cx3d is not None and cy3d is not None and pd.notna(cx3d) and pd.notna(cy3d):
-            depth_val   = np.sqrt(float(cx3d)**2 + float(cy3d)**2)
-            tag_str     = "(3D Success)" if state_tag == 1 else "(2D Fallback)"
-            plot_cx3d   = float(cx3d)
-            plot_cy3d   = float(cy3d)
-        elif winner is not None and pd.notna(winner.get('x_3d')) and pd.notna(winner.get('y_3d')):
-            plot_cx3d   = float(winner['x_3d'])
-            plot_cy3d   = float(winner['y_3d'])
-            depth_val   = np.sqrt(plot_cx3d**2 + plot_cy3d**2)
-            tag_str     = "(Approx — vehicle centre)"
-        else:
-            plot_cx3d   = None
-            plot_cy3d   = None
-            depth_val   = 0.0
-            tag_str     = "(No 3D data)"
-
-        fig, (ax_cand, ax_fin, ax_bev) = plt.subplots(1, 3, figsize=(24, 6))
-        fig.suptitle(
-            f"Mask ID: {m_idx}  |  "
-            f"STRICT Contained By {len(cand_boxes)} Vehicles  |  "
-            f"Est. Mask Depth: {depth_val:.1f} m",
-            fontweight='bold', fontsize=16
-        )
-
-        # ── Panel 1: Candidates ───────────────────────────────────────────
-        ax_cand.imshow(crop_img)
-        ax_cand.set_title(f"Target Candidates ({len(cand_boxes)})", fontsize=12)
-        ax_cand.axis('off')
-
-        for box in cand_boxes:
-            bw = box['xmax'] - box['xmin']
-            bh = box['ymax'] - box['ymin']
-            rect = patches.Rectangle(
-                (box['xmin'] - x1, box['ymin'] - y1), bw, bh,
-                linewidth=2, edgecolor='cyan', facecolor='none', linestyle='dashed')
-            ax_cand.add_patch(rect)
-            ax_cand.text(
-                box['xmin'] - x1, max(0, box['ymin'] - y1 - 10),
-                f"Target ID: {box['track_id']}",
-                color='cyan', weight='bold',
-                bbox=dict(facecolor='black', alpha=0.6, edgecolor='none'))
-
-        if m_cx is not None and m_cy is not None:
-            mcx_crop, mcy_crop = m_cx - x1, m_cy - y1
-            ax_cand.plot(mcx_crop, mcy_crop, 'w+', markersize=14, markeredgewidth=3)
-            ax_cand.text(
-                mcx_crop + 10, mcy_crop, f"Mask {m_idx}", color='white', weight='bold',
-                bbox=dict(facecolor='black', alpha=0.6, edgecolor='none', pad=2))
-
-        # ── Panel 2: Final Winner ─────────────────────────────────────────
-        ax_fin.imshow(crop_img)
-        ax_fin.set_title("Final Associated Vehicle", fontsize=12)
-        ax_fin.axis('off')
-
-        if winner is not None:
-            w_tid = int(winner['track_id'])
-            w_box = next((b for b in cand_boxes if b['track_id'] == w_tid), None)
-
-            if w_box:
-                bw = w_box['xmax'] - w_box['xmin']
-                bh = w_box['ymax'] - w_box['ymin']
-                rect = patches.Rectangle(
-                    (w_box['xmin'] - x1, w_box['ymin'] - y1), bw, bh,
-                    linewidth=3, edgecolor='#00FF00', facecolor='none')
-                ax_fin.add_patch(rect)
-                ax_fin.text(
-                    w_box['xmin'] - x1, max(0, w_box['ymin'] - y1 - 10),
-                    f"WINNER ID: {w_tid}",
-                    color='#00FF00', weight='bold',
-                    bbox=dict(facecolor='black', alpha=0.6, edgecolor='none'))
-
-            # Color by side
-            m_color = 'red'
-            if m_data['winner_side'] is not None:
-                side = m_data['winner_side']
-                if 'LEFT' in side:   m_color = 'gold'
-                elif 'RIGHT' in side: m_color = 'orange'
-
-            if m_cx is not None and m_cy is not None:
-                mcx_crop, mcy_crop = m_cx - x1, m_cy - y1
-                ax_fin.plot(mcx_crop, mcy_crop,
-                            marker='*', color=m_color,
-                            markersize=18, markeredgecolor='black')
-                ax_fin.text(
-                    mcx_crop + 15, mcy_crop,
-                    f"{m_data['winner_side']} INDICATOR",
-                    color=m_color, weight='bold',
-                    bbox=dict(facecolor='black', alpha=0.7, edgecolor='none'))
-        else:
-            ax_fin.text(0.5, 0.5, "NO WINNER",
-                        color='red', fontsize=20, weight='bold',
-                        ha='center', va='center', transform=ax_fin.transAxes)
-            if m_cx is not None and m_cy is not None:
-                ax_fin.plot(m_cx - x1, m_cy - y1, 'rX', markersize=14)
-
-        # ── Panel 3: BEV ─────────────────────────────────────────────────
-        ax_bev.set_title("3D Bird's Eye View (X-Y Plane)", fontsize=12)
-        ax_bev.grid(True, linestyle='--', alpha=0.5)
-        ax_bev.set_xlabel("Lateral X (meters)")
-        ax_bev.set_ylabel("Longitudinal Y (meters)")
-        ax_bev.plot(0, 0, marker='^', color='black', markersize=15, label='Ego Vehicle')
-
-        for box in cand_boxes:
-            c_row = box['row']
-            c_tid = box['track_id']
-
-            if pd.notna(c_row.get('x_3d')) and pd.notna(c_row.get('yaw_3d')):
-                V_x, V_y = c_row['x_3d'], c_row['y_3d']
-                yaw = c_row['yaw_3d']
-                W   = c_row.get('width_3d',  2.0)
-                L   = c_row.get('length_3d', 5.0)
-
-                c_x = [-W/2,  W/2,  W/2, -W/2, -W/2]
-                c_y = [ L/2,  L/2, -L/2, -L/2,  L/2]
-
-                box_pts = []
-                for bx, by in zip(c_x, c_y):
-                    rx = np.cos(yaw) * bx - np.sin(yaw) * by
-                    ry = np.sin(yaw) * bx + np.cos(yaw) * by
-                    box_pts.append([V_x + rx, V_y + ry])
-                box_pts = np.array(box_pts)
-
-                is_winner = (winner is not None and c_tid == int(winner['track_id']))
-                b_color  = '#00FF00' if is_winner else 'cyan'
-                l_width  = 3        if is_winner else 1
-                l_style  = '-'      if is_winner else '--'
-                b_label  = (f"Winner ID: {c_tid}" if is_winner
-                            else f"Candidate ID: {c_tid}")
-
-                ax_bev.plot(box_pts[:, 0], box_pts[:, 1],
-                            color=b_color, linewidth=l_width,
-                            linestyle=l_style, label=b_label)
-
-        # ── BEV: Indicator marker ─────────────────
-        if plot_cx3d is not None and plot_cy3d is not None:
-            winner_side = m_data['winner_side']
-            m_color = 'red'
-            if winner_side is not None:
-                if 'LEFT' in winner_side:    m_color = 'gold'
-                elif 'RIGHT' in winner_side: m_color = 'orange'
-            ax_bev.plot(plot_cx3d, plot_cy3d,
-                        marker='*', color=m_color, markersize=16,
-                        markeredgecolor='black', linestyle='None',
-                        label=f"Mask {m_idx} {tag_str} [{winner_side}]")
-        else:
-            ax_bev.text(0.5, 0.05, f"Mask {m_idx}: No 3D data",
-                        color='red', ha='center', transform=ax_bev.transAxes, fontsize=9)
-
-        ax_bev.set_aspect('equal', adjustable='datalim')
-        handles, labels = ax_bev.get_legend_handles_labels()
-        by_label = dict(zip(labels, handles))
-        ax_bev.legend(by_label.values(), by_label.keys(), loc='upper right')
-
-        plt.tight_layout()
-        plt.show()
-
-
-from PIL import Image
-
-# =============================================================================
-# SEGMENTATION EXPERIMENTS (SAM 3 Inference & Ablations)
-# =============================================================================
-
-def run_mask_threshold_ablation(image_path, cam_name, calib_data, generate_sam3_masks, processor, model, device, text_prompt="car headlight", fixed_conf=0.30):
-    """
-    Ablation Grid 1: Varying Mask Threshold (0.1 to 0.9) with fixed Confidence.
-    """
-    undistort_function = calib_data['cameras'][cam_name]['undistort_function']
-    raw_img = cv2.imread(image_path)
-    img_rgb = cv2.cvtColor(raw_img, cv2.COLOR_BGR2RGB)
-    flat_img = undistort_function(img_rgb)
-    pil_image = Image.fromarray(flat_img)
-
-    steps = np.arange(0.1, 1.0, 0.1)
-    print("Starting Ablation Grid 1: Varying Mask Threshold...")
-
-    fig1, axs1 = plt.subplots(9, 1, figsize=(16, 60), facecolor='white')
-    fig1.suptitle(
-        f"SAM3 Mask Threshold Sweep  |  conf_threshold fixed = {fixed_conf}  |  Prompt: '{text_prompt}'",
-        fontsize=13, fontweight='bold', y=1.005
-    )
-
-    for idx, m_thresh in enumerate(steps):
-        m_val = round(m_thresh, 1)
-        ax = axs1[idx]
-
-        masks_t, scores_t = generate_sam3_masks(
-            image_path=pil_image,
-            text_prompt=text_prompt,
-            exclude_prompt=None,
-            processor=processor, model=model, device=device,
-            conf_threshold=fixed_conf, mask_threshold=m_val
-        )
-
-        ax.imshow(pil_image)
-        ax.axis('off')
-        ax.set_title(
-            f"mask_threshold = {m_val}   |   masks found: {len(masks_t)}",
-            fontsize=11, fontweight='bold', color='#111111', pad=4
-        )
-        ax.set_facecolor('#f7f7f7')
-
-        if len(masks_t) > 0:
-            mask_overlay = np.zeros((pil_image.size[1], pil_image.size[0], 4), dtype=np.float32)
-            for m in masks_t:
-                mask_np = m.cpu().numpy()
-                mask_overlay[mask_np > 0] = [0, 1, 1, 0.6]   # cyan
-            ax.imshow(mask_overlay)
-
-    plt.tight_layout(rect=[0, 0, 1, 0.98])
-    plt.show()
-
-def run_conf_threshold_ablation(image_path, cam_name, calib_data, generate_sam3_masks, processor, model, device, text_prompt="car taillight", fixed_mask=0.60):
-    """
-    Ablation Grid 2: Varying Confidence Threshold (0.1 to 0.9) with fixed Mask threshold.
-    """
-    undistort_function = calib_data['cameras'][cam_name]['undistort_function']
-    raw_img = cv2.imread(image_path)
-    img_rgb = cv2.cvtColor(raw_img, cv2.COLOR_BGR2RGB)
-    flat_img = undistort_function(img_rgb)
-    pil_image = Image.fromarray(flat_img)
-
-    steps = np.arange(0.1, 1.0, 0.1)
-    print("Starting Ablation Grid 2: Varying Confidence Threshold...")
-
-    fig1, axs1 = plt.subplots(9, 1, figsize=(16, 60), facecolor='white')
-    fig1.suptitle(
-        f"SAM3 Confidence Threshold Sweep  |  mask_threshold fixed = {fixed_mask}  |  Prompt: '{text_prompt}'",
-        fontsize=13, fontweight='bold', y=1.005
-    )
-
-    for idx, c_thresh in enumerate(steps):
-        c_val = round(c_thresh, 1)
-        ax = axs1[idx]
-
-        masks_t, scores_t = generate_sam3_masks(
-            image_path=pil_image,
-            text_prompt=text_prompt,
-            exclude_prompt=None,
-            processor=processor, model=model, device=device,
-            conf_threshold=c_val, mask_threshold=fixed_mask
-        )
-
-        ax.imshow(pil_image)
-        ax.axis('off')
-        ax.set_title(
-            f"conf_threshold = {c_val}   |   masks found: {len(masks_t)}",
-            fontsize=11, fontweight='bold', color='#111111', pad=4
-        )
-        ax.set_facecolor('#f7f7f7')
-
-        if len(masks_t) > 0:
-            mask_overlay = np.zeros((pil_image.size[1], pil_image.size[0], 4), dtype=np.float32)
-            for m in masks_t:
-                mask_np = m.cpu().numpy()
-                mask_overlay[mask_np > 0] = [1, 0, 1, 0.6]   # magenta
-            ax.imshow(mask_overlay)
-
-    plt.tight_layout(rect=[0, 0, 1, 0.98])
-    plt.show()
-
-def run_single_sam3_inference(image_path, cam_name, calib_data, generate_sam3_masks, processor, model, device, text_prompt="car taillight", exclude_prompt=None, conf_threshold=0.5, mask_threshold=0.6):
-    """
-    Run a single SAM3 Inference with specific tunable parameters and plot the resulting masks.
-    """
-    undistort_function = calib_data['cameras'][cam_name]['undistort_function']
-    raw_img = cv2.imread(image_path)
-    img_rgb = cv2.cvtColor(raw_img, cv2.COLOR_BGR2RGB)
-    flat_img = undistort_function(img_rgb)
-    pil_flat_img = Image.fromarray(flat_img)
-
-    target_masks, target_scores = generate_sam3_masks(
-        image_path=pil_flat_img, 
-        text_prompt=text_prompt, 
-        exclude_prompt=exclude_prompt,
-        processor=processor,
-        model=model,
-        device=device,
-        conf_threshold=conf_threshold, 
-        mask_threshold=mask_threshold
-    )
-
-    masks_cpu = target_masks.cpu().numpy()
-    scores_cpu = target_scores.cpu().numpy()
-
-    fig, ax = plt.subplots(1, 1, figsize=(16, 9))
-    fig.patch.set_facecolor('white')
-
-    ax.imshow(flat_img)
-    ax.set_title(f"SAM 3 Masks | Prompt: '{text_prompt}'", fontsize=18, color='black', fontweight='bold')
-    ax.axis('off')
-
-    legend_elements = []
-    if len(masks_cpu) == 0:
-        print("No masks detected with the current thresholds.")
-    else:
-        for i, (mask, score) in enumerate(zip(masks_cpu, scores_cpu)):
-            if mask.sum() == 0:
-                continue
-                
-            solid_color = np.random.random(3)
-            overlay_color = np.concatenate([solid_color, [0.8]]) 
-            
-            h, w = mask.shape
-            color_overlay = np.zeros((h, w, 4))
-            color_overlay[mask > 0] = overlay_color
-            ax.imshow(color_overlay)
-            
-            patch = mpatches.Patch(
-                color=solid_color, 
-                label=f'Mask {i+1}: {score:.2f}'
-            )
-            legend_elements.append(patch)
-
-    if legend_elements:
-        ax.legend(
-            handles=legend_elements,
-            loc='upper right',
-            title="Confidence Scores",
-            title_fontsize=12,
-            fontsize=10,
-            facecolor='white',
-            labelcolor='black',
-            edgecolor='none',
-            framealpha=0.8,
-            borderpad=1
-        )
-
-    plt.tight_layout()
-    plt.show()
-
-
-import ast
-
-import ast
-import sys
-import pandas as pd
-from scipy.signal import find_peaks
-
-
-# =============================================================================
-# FREQUENCY / BLINK DETECTION EXPERIMENTS
-# =============================================================================
-#
-# Purpose: Demonstrate how key detection parameters affect the blink detector.
-#   The output of indicator_core.detect_blinks_per_camera() is treated as
-#   GROUND TRUTH. Each sweep row overlays the GT blink regions in green so
-#   the reader can immediately see which parameter value reproduces the GT.
-#
-# Inputs (per function):
-#   raw_csv_path  — CSV output of model_tools_v19.process_all_valid_images_with_sam
-#   gt_csv_path   — CSV output of indicator_core.detect_blinks_per_camera
-#                   (must contain {indicator_col}_blink_state column)
-#
-# Key parameters swept (most impactful, in order):
-#   B1: autocorr_min_peak    — autocorrelation sensitivity (main knob)
-#   B2: min_detrended_range  — flatness gate (kills non-blinking tracks)
-#   B3: detrend_window_sec   — drift removal window
-# =============================================================================
-
-
-# ─── helpers ─────────────────────────────────────────────────────────────────
+# HELPER FUNCTIONS
 
 def _load(path_or_df):
     """Accept either a file path string or an already-loaded DataFrame."""
@@ -994,8 +1283,7 @@ def _get_gt_binary(gt_df, track_id, cam_name, indicator_col):
 def _run_detect(signal, fps,
                 autocorr_min_peak, min_detrended_range, detrend_window_sec):
     """Call indicator_core.detect_blink_signal with given params."""
-    sys.path.insert(0, 'Functions')
-    from indicator_core import detect_blink_signal
+    from functions.indicator_core import detect_blink_signal
     return detect_blink_signal(
         signal, fps,
         detrend_window_sec, 0.3,      # detrend_noise_factor fixed
@@ -1005,8 +1293,6 @@ def _run_detect(signal, fps,
         0.8, 2.5,                      # blink_min_hz, blink_max_hz fixed
         2, 40.0,                       # min_cycles, max_jitter_pct fixed
     )
-
-
 
 def _draw_blink_row(axes, signal, res, gt_binary, fps, sweep_label, autocorr_threshold=None):
     """
@@ -1175,9 +1461,8 @@ def _draw_blink_row(axes, signal, res, gt_binary, fps, sweep_label, autocorr_thr
             ha='center', va='center', transform=ax.transAxes,
             family='monospace', linespacing=1.6)
 
-# =============================================================================
-# B1: Sweep autocorr_min_peak  (autocorrelation sensitivity)
-# =============================================================================
+#--------------------------------------------------------------------------------------
+# 5.1 Sweep autocorr_min_peak  (autocorrelation sensitivity)
 
 def run_autocorr_sweep(
     raw_csv_path,
@@ -1191,7 +1476,7 @@ def run_autocorr_sweep(
     fixed_detrend_window = 2.5,
 ):
     """
-    Experiment B1 — sweep autocorr_min_peak (autocorrelation sensitivity).
+    Experiment — sweep autocorr_min_peak (autocorrelation sensitivity).
 
     This is the single most important parameter.
       Low  → easier detection, risk of false positives.
@@ -1206,18 +1491,17 @@ def run_autocorr_sweep(
     GT blink regions (from indicator_core output) are shaded GREEN on
     panels 1 and 2 so the reader can see which value matches the ground truth.
 
-    Parameters
-    ----------
-    raw_csv_path         : str or DataFrame  — model_tools output CSV
-    gt_csv_path          : str or DataFrame  — indicator_core output CSV
-                           (must contain {indicator_col}_blink_state column)
-    track_id             : int/str  known-blinking track to analyse
-    cam_name             : str      e.g. 'front_right_camera'
-    indicator_col        : str      e.g. 'rear_left_indicator'
-    fps                  : float    video frame rate (e.g. 10.0)
-    autocorr_values      : tuple    exactly 3 values to compare
-    fixed_min_range      : float    min_detrended_range held constant
-    fixed_detrend_window : float    detrend_window_sec held constant
+    Args:
+        raw_csv_path         : str or DataFrame  — model_tools output CSV
+        gt_csv_path          : str or DataFrame  — indicator_core output CSV
+                               (must contain {indicator_col}_blink_state column)
+        track_id             : int/str  known-blinking track to analyse
+        cam_name             : str      e.g. 'front_right_camera'
+        indicator_col        : str      e.g. 'rear_left_indicator'
+        fps                  : float    video frame rate (e.g. 10.0)
+        autocorr_values      : tuple    exactly 3 values to compare
+        fixed_min_range      : float    min_detrended_range held constant
+        fixed_detrend_window : float    detrend_window_sec held constant
     """
     raw_df = _load(raw_csv_path)
     gt_df  = _load(gt_csv_path)
@@ -1267,9 +1551,8 @@ def run_autocorr_sweep(
     plt.show()
 
 
-# =============================================================================
-# B3: Sweep detrend_window_sec  (drift removal window)
-# =============================================================================
+#--------------------------------------------------------------------------------------
+# 5.2 Sweep detrend_window_sec  (drift removal window)
 
 def run_detrend_window_sweep(
     raw_csv_path,
@@ -1283,7 +1566,7 @@ def run_detrend_window_sweep(
     fixed_min_range  = 5.0,
 ):
     """
-    Experiment B3 — sweep detrend_window_sec (rolling-median baseline window).
+    Experiment — sweep detrend_window_sec (rolling-median baseline window).
 
     Controls how aggressively slow illumination drift is removed.
 
@@ -1296,17 +1579,16 @@ def run_detrend_window_sweep(
 
     GT blink regions shaded GREEN for direct comparison.
 
-    Parameters
-    ----------
-    raw_csv_path     : str or DataFrame  — model_tools output CSV
-    gt_csv_path      : str or DataFrame  — indicator_core output CSV
-    track_id         : int/str  known-blinking track
-    cam_name         : str
-    indicator_col    : str
-    fps              : float
-    window_values    : tuple   exactly 3 detrend_window_sec values to compare
-    fixed_autocorr   : float   autocorr_min_peak held constant
-    fixed_min_range  : float   min_detrended_range held constant
+    Args:
+        raw_csv_path     : str or DataFrame  — model_tools output CSV
+        gt_csv_path      : str or DataFrame  — indicator_core output CSV
+        track_id         : int/str  known-blinking track
+        cam_name         : str
+        indicator_col    : str
+        fps              : float
+        window_values    : tuple   exactly 3 detrend_window_sec values to compare
+        fixed_autocorr   : float   autocorr_min_peak held constant
+        fixed_min_range  : float   min_detrended_range held constant
     """
     raw_df = _load(raw_csv_path)
     gt_df  = _load(gt_csv_path)
@@ -1353,278 +1635,4 @@ def run_detrend_window_sweep(
         _draw_blink_row(data_axes, signal, res, gt_binary, fps, sweep_label='',
                         autocorr_threshold=fixed_autocorr)
 
-    plt.show()
-
-
-# =============================================================================
-# DEPTH ESTIMATION EXPERIMENTS  (DA3 vs LiDAR ground truth)
-# =============================================================================
-#
-# Purpose: Evaluate the accuracy of the Depth Anything v3 (DA3) foundation model
-#   by comparing its output against physical LiDAR measurements projected into the
-#   camera frame. Four scaling strategies are compared side-by-side:
-#
-#   1. RAW       — inverse of raw DA3 disparity, no calibration (structural baseline)
-#   2. GLOBAL    — single median scale factor fitted over all LiDAR-visible pixels
-#   3. SHIFT     — affine fit (scale + shift) using the focal length f_x
-#   4. ZONAL     — spatially-varying scale map interpolated from LiDAR sparse points
-#
-# Each row of the output shows an error-coloured overlay on the camera image (left)
-# and a predicted-vs-true scatter plot with the ideal 1:1 line (right).
-# MAE is reported in the scatter title so the best strategy is immediately clear.
-
-def compare_raw_depth_vs_lidar(image_name, cam_name, df_cam, calib_data, depth_model, device, seq_dir):
-    """
-    Compare DA3 depth estimation against LiDAR ground truth using four scaling strategies.
-
-    Scaling strategies (one row each in the output figure):
-      1. RAW        — 1 / disparity, no calibration at all
-      2. GLOBAL     — single median scale fitted over all LiDAR-visible pixels
-      3. SHIFT      — affine fit (scale + shift) via camera focal length f_x
-      4. ZONAL      — spatially-varying scale map (griddata interpolation)
-
-    Each row shows:
-      Left  — error-coloured scatter overlay on the undistorted camera frame
-              (green = accurate, red = large error, normalised 0-100 %)
-      Right — predicted depth vs true LiDAR depth scatter with ideal 1:1 line
-              and MAE in the title
-
-    Parameters
-    ----------
-    image_name  : str   filename of the camera image, e.g. '1750164055850.jpg'
-    cam_name    : str   camera key in calib_data, e.g. 'front_right_camera'
-    df_cam      : DataFrame  camera-output CSV from model_tools_v19
-    calib_data  : dict  calibration dict (undistort functions, K, cTv, vTl)
-    depth_model : object   loaded DA3 model with .infer_image() or .inference()
-    device      : str   'cuda' or 'cpu'
-    seq_dir     : str   root folder containing per-camera image dirs and LiDAR NPZ files
-    """
-    print(f"🔬 Launching Depth Accuracy Analysis for {image_name}")
-    
-    cam_ts = int(image_name.split('.')[0])
-    frame_data = df_cam[df_cam['camera_timestamp'] == cam_ts].copy()
-    if frame_data.empty:
-        print("❌ No data for this frame.")
-        return
-        
-    master_ts = int(frame_data['timestamp'].iloc[0])
-    lidar_path = os.path.join(seq_dir, "middle_lidar", f"{master_ts}.npz")
-    cam_dir = os.path.join(seq_dir, cam_name)
-    full_image_path = os.path.join(cam_dir, image_name)
-
-    undistort_function = calib_data['cameras'][cam_name]['undistort_function']
-    raw_img = cv2.imread(full_image_path)
-    img_rgb = cv2.cvtColor(raw_img, cv2.COLOR_BGR2RGB)
-    flat_img = undistort_function(img_rgb)
-    img_h, img_w = flat_img.shape[:2]
-
-    # 1. Get LiDAR points
-    lidar_data = np.load(lidar_path)
-    pts_raw = np.vstack([lidar_data['x'], lidar_data['y'], lidar_data['z']]).T
-    pts_hom = np.hstack((pts_raw, np.ones((pts_raw.shape[0], 1))))
-    
-    vTl = np.array(calib_data['lidars']['middle_lidar']['vTl'], dtype=np.float64)
-    cam_calib = calib_data['cameras'][cam_name]
-    cTv = np.array(cam_calib['cTv'], dtype=np.float64)
-    K = np.array(cam_calib['K_undistortion'], dtype=np.float64)
-    
-    cam_points = ((cTv @ vTl) @ pts_hom.T).T
-    valid_z = cam_points[:, 2] > 0
-    cam_points = cam_points[valid_z]
-    
-    uv_points = (K @ cam_points[:, :3].T).T
-    u = uv_points[:, 0] / uv_points[:, 2]
-    v = uv_points[:, 1] / uv_points[:, 2]
-    
-    valid_uv = (u >= 0) & (u < img_w) & (v >= 0) & (v < img_h)
-    u_valid, v_valid = u[valid_uv].astype(int), v[valid_uv].astype(int)
-    true_z = cam_points[valid_uv, 2]
-
-    # 2. Get DA3 Raw Depth
-    with torch.no_grad():
-        if hasattr(depth_model, 'infer_image'):
-            raw_depth = depth_model.infer_image(flat_img)
-        elif hasattr(depth_model, 'inference'):
-            pred = depth_model.inference([flat_img])
-            raw_depth = pred.depth[0] if hasattr(pred, 'depth') else pred[0]
-            
-    if raw_depth.shape[:2] != (img_h, img_w):
-        disparity = cv2.resize(raw_depth, (img_w, img_h), interpolation=cv2.INTER_CUBIC)
-    else:
-        disparity = raw_depth
-
-    # 3. Apply a single Global Scale
-    disp_sampled = disparity[v_valid, u_valid]
-    valid_disp = disp_sampled > 1e-6
-    true_z = true_z[valid_disp]
-    disp_sampled = disp_sampled[valid_disp]
-    u_val = u_valid[valid_disp]
-    v_val = v_valid[valid_disp]
-    
-    global_scale = np.median(true_z / np.clip(disp_sampled, 1e-6, None))
-    global_metric_depth = global_scale * disparity
-    predicted_z_global = global_metric_depth[v_val, u_val]
-    
-    # 4. Apply Zonal Scale (Griddata Interpolation)
-    sparse_scales = true_z / np.clip(disp_sampled, 1e-6, None)
-    from scipy.interpolate import griddata
-    grid_x, grid_y = np.meshgrid(np.arange(img_w), np.arange(img_h))
-    points = np.vstack((u_val, v_val)).T
-    
-    zonal_scale_map = griddata(
-        points, sparse_scales, (grid_x, grid_y), 
-        method='linear', fill_value=global_scale
-    )
-    if np.any(np.isnan(zonal_scale_map)):
-        zonal_scale_map = griddata(points, sparse_scales, (grid_x, grid_y), method='nearest', fill_value=global_scale)
-        
-    zonal_metric_depth = zonal_scale_map * disparity
-    predicted_z_zonal = zonal_metric_depth[v_val, u_val]
-    
-    # 4.5 Apply Global Scale + Shift (Using f_x from Camera Projection Matrix)
-    f_x = K[0, 0]
-    # Solve: f_x / True_Z = s * disparity + t
-    s, t = np.polyfit(disp_sampled, f_x / true_z, 1)
-    
-    # Apply to entire map
-    global_shift_depth = f_x / (s * np.clip(disparity, 1e-6, None) + t)
-    # Prevent negative depths if shift is large
-    global_shift_depth = np.clip(global_shift_depth, 0.1, 200.0)
-    predicted_z_shift = global_shift_depth[v_val, u_val]
-    
-    # 5. Calculate Errors
-    raw_depth = 1.0 / disp_sampled
-    error_pct_raw = (np.abs(raw_depth - true_z) / true_z) * 100
-    mae_raw = np.mean(np.abs(raw_depth - true_z))
-    
-    error_pct_global = (np.abs(predicted_z_global - true_z) / true_z) * 100
-    mae_global = np.mean(np.abs(predicted_z_global - true_z))
-    
-    error_pct_shift = (np.abs(predicted_z_shift - true_z) / true_z) * 100
-    mae_shift = np.mean(np.abs(predicted_z_shift - true_z))
-    
-    error_pct_zonal = (np.abs(predicted_z_zonal - true_z) / true_z) * 100
-    mae_zonal = np.mean(np.abs(predicted_z_zonal - true_z))
-    
-    # ── Shared style constants ────────────────────────────────────────────────
-    TXT       = '#111111'
-    GRID_KW   = dict(linestyle='--', color='#dddddd', alpha=0.7)
-    SCATTER_S = 4
-    lim_z     = max(true_z) * 1.05   # common axis limit for all scatter plots
-
-    def _style_scatter(ax, xlabel='True Depth (m)', ylabel='Predicted Depth (m)'):
-        """Apply uniform style to a predicted-vs-true scatter axis."""
-        ax.set_facecolor('#f7f7f7')
-        ax.set_xlabel(xlabel, color=TXT, fontsize=9)
-        ax.set_ylabel(ylabel, color=TXT, fontsize=9)
-        ax.set_xlim(0, lim_z); ax.set_ylim(0, lim_z)
-        ax.grid(**GRID_KW)
-        ax.tick_params(labelsize=8)
-        # Ideal 1:1 line
-        ax.plot([0, lim_z], [0, lim_z], color='#cc0000', lw=1.8,
-                linestyle='--', label='ideal (y=x)')
-        ax.spines['top'].set_visible(False)
-        ax.spines['right'].set_visible(False)
-
-    # ── Figure layout ─────────────────────────────────────────────────────────
-    # 5 rows × 2 columns:
-    #   col 0 — error-coloured overlay on camera frame (RdYlGn: green=good, red=bad)
-    #   col 1 — predicted vs true scatter with 1:1 ideal line + MAE
-    # Row 0 — RAW disparity map (left) + correlation before any scaling (right)
-    # Row 1 — RAW depth error
-    # Row 2 — GLOBAL scale error
-    # Row 3 — GLOBAL + SHIFT (f_x) error
-    # Row 4 — ZONAL scale error
-    fig, axs = plt.subplots(5, 2, figsize=(24, 40), facecolor='white')
-    fig.suptitle(
-        f"Depth Accuracy Experiment — DA3 vs LiDAR  |  {cam_name}  |  {image_name}\n"
-        f"Colour scale: green = low error, red = high error (0–100 %)",
-        color=TXT, fontsize=13, fontweight='bold', y=1.005
-    )
-
-    # ── Row 0: RAW disparity map + pre-scaling correlation ───────────────────
-    ax = axs[0, 0]
-    im0 = ax.imshow(disparity, cmap='turbo')
-    ax.set_title('RAW DA3 Disparity Map  (relative, no metric calibration)',
-                 fontsize=11, fontweight='bold', color=TXT)
-    plt.colorbar(im0, ax=ax, label='Relative disparity')
-    ax.axis('off')
-
-    ax = axs[0, 1]
-    ax.scatter(true_z, raw_depth, s=SCATTER_S, alpha=0.30, color='#7b2fa8')
-    ax.set_facecolor('#f7f7f7')
-    ax.set_xlabel('True LiDAR Depth (m)', color=TXT, fontsize=9)
-    ax.set_ylabel('Raw Disparity Value  (1 / disparity)', color=TXT, fontsize=9)
-    ax.set_title('RAW Correlation — before any metric calibration',
-                 fontsize=11, fontweight='bold', color=TXT)
-    ax.grid(**GRID_KW)
-    ax.tick_params(labelsize=8)
-    ax.spines['top'].set_visible(False)
-    ax.spines['right'].set_visible(False)
-
-    # ── Row 1: RAW depth — metric error after 1/disparity ────────────────────
-    ax = axs[1, 0]
-    ax.imshow(flat_img)
-    sc = ax.scatter(u_val, v_val, c=error_pct_raw, cmap='RdYlGn_r',
-                    s=SCATTER_S, alpha=0.85, vmin=0, vmax=100)
-    ax.set_title(f'RAW Depth  |  Error overlay  (MAE = {mae_raw:.2f} m)',
-                 fontsize=11, fontweight='bold', color=TXT)
-    plt.colorbar(sc, ax=ax, label='Absolute error (%)', shrink=0.9)
-    ax.axis('off')
-
-    ax = axs[1, 1]
-    ax.scatter(true_z, raw_depth, s=SCATTER_S, alpha=0.30, color='#e07b00')
-    _style_scatter(ax, ylabel='Raw depth  (m)')
-    ax.set_title(f'RAW Depth Accuracy  |  MAE = {mae_raw:.2f} m',
-                 fontsize=11, fontweight='bold', color=TXT)
-
-    # ── Row 2: GLOBAL scale ───────────────────────────────────────────────────
-    ax = axs[2, 0]
-    ax.imshow(flat_img)
-    sc = ax.scatter(u_val, v_val, c=error_pct_global, cmap='RdYlGn_r',
-                    s=SCATTER_S, alpha=0.85, vmin=0, vmax=100)
-    ax.set_title(f'GLOBAL Scale  |  Error overlay  (MAE = {mae_global:.2f} m)',
-                 fontsize=11, fontweight='bold', color=TXT)
-    plt.colorbar(sc, ax=ax, label='Absolute error (%)', shrink=0.9)
-    ax.axis('off')
-
-    ax = axs[2, 1]
-    ax.scatter(true_z, predicted_z_global, s=SCATTER_S, alpha=0.30, color='#2255cc')
-    _style_scatter(ax)
-    ax.set_title(f'GLOBAL Scale Accuracy  |  MAE = {mae_global:.2f} m',
-                 fontsize=11, fontweight='bold', color=TXT)
-
-    # ── Row 3: GLOBAL + SHIFT (affine fit using f_x) ──────────────────────────
-    ax = axs[3, 0]
-    ax.imshow(flat_img)
-    sc = ax.scatter(u_val, v_val, c=error_pct_shift, cmap='RdYlGn_r',
-                    s=SCATTER_S, alpha=0.85, vmin=0, vmax=100)
-    ax.set_title(f'GLOBAL Scale + Shift (f_x)  |  Error overlay  (MAE = {mae_shift:.2f} m)',
-                 fontsize=11, fontweight='bold', color=TXT)
-    plt.colorbar(sc, ax=ax, label='Absolute error (%)', shrink=0.9)
-    ax.axis('off')
-
-    ax = axs[3, 1]
-    ax.scatter(true_z, predicted_z_shift, s=SCATTER_S, alpha=0.30, color='#aa00aa')
-    _style_scatter(ax)
-    ax.set_title(f'GLOBAL Scale + Shift Accuracy  |  MAE = {mae_shift:.2f} m',
-                 fontsize=11, fontweight='bold', color=TXT)
-
-    # ── Row 4: ZONAL scale (spatially-varying interpolated map) ──────────────
-    ax = axs[4, 0]
-    ax.imshow(flat_img)
-    sc = ax.scatter(u_val, v_val, c=error_pct_zonal, cmap='RdYlGn_r',
-                    s=SCATTER_S, alpha=0.85, vmin=0, vmax=100)
-    ax.set_title(f'ZONAL Scale  |  Error overlay  (MAE = {mae_zonal:.2f} m)',
-                 fontsize=11, fontweight='bold', color=TXT)
-    plt.colorbar(sc, ax=ax, label='Absolute error (%)', shrink=0.9)
-    ax.axis('off')
-
-    ax = axs[4, 1]
-    ax.scatter(true_z, predicted_z_zonal, s=SCATTER_S, alpha=0.30, color='#007700')
-    _style_scatter(ax)
-    ax.set_title(f'ZONAL Scale Accuracy  |  MAE = {mae_zonal:.2f} m',
-                 fontsize=11, fontweight='bold', color=TXT)
-
-    plt.tight_layout()
     plt.show()

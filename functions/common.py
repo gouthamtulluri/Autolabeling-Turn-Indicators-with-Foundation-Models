@@ -1,12 +1,4 @@
-import os
-# import rospy
-from pathlib import Path
-import csv
-import numpy as np
-import cv2
-import json
-
-
+#-----------------------------------------------------------------------------------
 # MIT License
 
 # Copyright (c) 2025 Computer Vision for Intelligent Mobility Systems
@@ -28,6 +20,15 @@ import json
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
+#-----------------------------------------------------------------------------------
+
+import os
+# import rospy     # creating dependency issues
+from pathlib import Path
+import csv
+import numpy as np
+import cv2
+import json
 
 
 def read_file_paths(path, file_type):
@@ -230,6 +231,37 @@ def get_vehicle_dimension(dim_params):
 
 
 def load_calibration_file(file_path):
+    """
+    Loads and parses the sensor calibration JSON file into a structured dictionary.
+    Args:
+        file_path (str): The path to the calibration JSON file.
+    Returns:
+        dict: {
+            'cameras': {
+                'camera_name': {
+                    'K': ...,
+                    'D': ...,
+                    'K_undistortion': ...,
+                    'image_size': ...,
+                    'undistort_function': ...,
+                    'cTv': ...
+                },
+                ...
+            },
+            'lidars': {
+                'lidar_name': {
+                    'vTl': ...
+                },
+                ...
+            },
+            'vehicle': {
+                'dimension': ...
+            },
+            'adma': {
+                'vTa': ...
+            }
+        }
+    """
     with open(file_path, 'r') as f:
         calibration = json.load(f)
 
@@ -240,7 +272,10 @@ def load_calibration_file(file_path):
         'adma': {}
     }
 
+    # Parse each sensor or system component from the raw calibration data
     for key, value in calibration.items():
+        
+        # 1. Process Camera Sensors
         if '_camera' in key:
             intrinsics = value.get('intrinsics', {})
             extrinsics = value.get('extrinsics', {})
@@ -248,10 +283,10 @@ def load_calibration_file(file_path):
             if not intrinsics or not extrinsics:
                 continue
 
-            # Intrinsic matrix with correction
+            # Compute intrinsic matrix and distortion correction profile
             K, D, K_undistortion, image_size, undistort_function = get_camera_intrinsics(intrinsics)
 
-            # Extrinsic matrix (camera to vehicle)
+            # Compute extrinsic transformation matrix (camera-to-vehicle)
             cTv = get_camera_extrinsics(extrinsics)
 
             data['cameras'][key] = {
@@ -263,24 +298,31 @@ def load_calibration_file(file_path):
                 'cTv': cTv
             }
 
+        # 2. Process LiDAR Sensors
         elif '_lidar' in key:
             extrinsics = value.get('extrinsics', {})
             if not extrinsics:
                 continue
+                
+            # Compute extrinsic transformation matrix (vehicle-to-lidar)
             vTl = get_lidar_extrinsics(extrinsics)
             data['lidars'][key] = {
                 'vTl': vTl
             }
 
+        # 3. Process Ego-Vehicle Dimensions
         elif key == 'state':
             dimension = value.get('dimension', None)
             if dimension is not None:
                 data['vehicle']['dimension'] = get_vehicle_dimension(dimension)
         
+        # 4. Process ADMA (Inertial Measurement Unit / GPS)
         elif key == 'adma':
             extrinsics = value.get('extrinsics', {})
             if not extrinsics:
                 continue
+                
+            # Compute extrinsic transformation matrix (vehicle-to-ADMA)
             vTa = get_adma_extrinsics(extrinsics)
             data['adma'] = {
                 'vTa': vTa

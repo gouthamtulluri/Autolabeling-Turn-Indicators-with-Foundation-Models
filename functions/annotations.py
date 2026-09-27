@@ -1,7 +1,4 @@
-import os
-import json
-
-
+#-----------------------------------------------------------------------------------
 # MIT License
 
 # Copyright (c) 2025 Computer Vision for Intelligent Mobility Systems
@@ -23,12 +20,25 @@ import json
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
+#-----------------------------------------------------------------------------------
+
+
+import os
+import json
 
 
 def load_annotation_data(labels_path):
+    """
+    Loads JSON annotation data from a specified file path.
+    Args:
+        labels_path (str): The absolute or relative path to the JSON labels file.
+    Returns:
+        dict or None: The parsed JSON data (typically in track-wise format), 
+                      or None if the provided path is None.
+    """
     if labels_path is None:
         return None
-
+    # Load the JSON file into a Python dictionary
     with open(os.path.join(labels_path), 'r') as f:
         labels_trackwise = json.load(f)
     
@@ -36,35 +46,61 @@ def load_annotation_data(labels_path):
 
 
 def convert_labels_from_tracks_wise_to_timestamp_wise(labels, skip_tracks=[]):
+    """
+    Converts track-wise labels into a frame-by-frame (timestamp-wise) format.
+    Args:
+        labels (dict): The original track-wise dictionary loaded from JSON, 
+                       containing a "tracks" list.
+    Returns:
+        dict: {
+            timestamp: [
+                {
+                    "track_id": ...,
+                    "object_type": ...,
+                    "position": ...,
+                    "orientation": ...,
+                    "dimension": ...,
+                    "attributes": {...}
+                },
+                ...
+            ],
+            ...
+        }
+    """
     if labels is None:
         return None
-
     labels_new = {}
-
+    # Iterate through every unique vehicle/object track
     for track in labels['tracks']:
+        
+        # Ignore explicitly skipped tracks
         if track['track_id'] in skip_tracks:
             continue
+            
+        # Unpack the track data frame-by-frame
         for timestamp_index, timestamp in enumerate(track['timestamps']):
+            
+            # Initialize the timestamp array if it doesn't exist yet
             if timestamp not in labels_new.keys():
                 labels_new[timestamp] = []
-
+            # Extract geometric and semantic data for this specific frame
             this_dict = {
                 'track_id': track['track_id'],
                 'object_type': track['object_type'],
                 'position': track['positions'][timestamp_index],
                 'orientation': track['orientations'][timestamp_index],
+                # Dimensions might be static (len == 1) or dynamic across frames
                 'dimension': track['dimensions'][0] if len(track['dimensions']) == 1 else track['dimensions'][timestamp_index],
                 'attributes': dict(),
             }
-
+            # Handle custom attributes (checking if they are static or dynamic per-frame)
             for k, v in track['attributes'].items():
                 if isinstance(v, list):
                     this_dict['attributes'][k] = v[timestamp_index]
                 else:
                     this_dict['attributes'][k] = v
-
+            # Append the extracted object to the specific timestamp container
             labels_new[timestamp].append(this_dict)
-
     return labels_new
 
 

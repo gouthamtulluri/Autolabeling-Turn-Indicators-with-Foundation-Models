@@ -1,3 +1,4 @@
+from functions import indicator_core
 import ast
 import numpy as np
 import pandas as pd
@@ -22,6 +23,38 @@ def detect_blink_signal(signal_pct, fps,
     Stage 5: Inter-pulse spacing (secondary confirmation).
     Stage 6: Final decision: freq_ok AND autocorr_strength_ok AND cycles_ok.
     """
+    
+    def run_length_clean(arr, min_on, min_off):
+        """
+        Two-pass run-length denoiser.
+        Pass 1: fill short OFF gaps  (fixes notches at the top of pulses).
+        Pass 2: remove short ON pulses (removes single-frame noise spikes).
+        """
+        n, out = len(arr), arr.copy()
+        i = 0
+        while i < n:                       # Pass 1: fill OFF gaps
+            if out[i] == 0:
+                j = i + 1
+                while j < n and out[j] == 0:
+                    j += 1
+                if (j - i) < min_off and i > 0 and j < n:
+                    out[i:j] = 1
+                i = j
+            else:
+                i += 1
+        i = 0
+        while i < n:                       # Pass 2: remove short ON pulses
+            if out[i] == 1:
+                j = i + 1
+                while j < n and out[j] == 1:
+                    j += 1
+                if (j - i) < min_on:
+                    out[i:j] = 0
+                i = j
+            else:
+                i += 1
+        return out
+
     n_sig = len(signal_pct)
 
     # ── Stage 1: Rolling-median detrend ───────────────────────────────────────
@@ -202,44 +235,7 @@ def detect_blink_signal(signal_pct, fps,
     return result
 
 
-def run_length_clean(arr, min_on, min_off):
-    """
-    Two-pass run-length denoiser.
-    Pass 1: fill short OFF gaps  (fixes notches at the top of pulses).
-    Pass 2: remove short ON pulses (removes single-frame noise spikes).
-    """
-    n, out = len(arr), arr.copy()
-    i = 0
-    while i < n:                       # Pass 1: fill OFF gaps
-        if out[i] == 0:
-            j = i + 1
-            while j < n and out[j] == 0:
-                j += 1
-            if (j - i) < min_off and i > 0 and j < n:
-                out[i:j] = 1
-            i = j
-        else:
-            i += 1
-    i = 0
-    while i < n:                       # Pass 2: remove short ON pulses
-        if out[i] == 1:
-            j = i + 1
-            while j < n and out[j] == 1:
-                j += 1
-            if (j - i) < min_on:
-                out[i:j] = 0
-            i = j
-        else:
-            i += 1
-    return out
-
-
-
-
-
-# =============================================================================
-# PUBLIC FUNCTION 1 — Camera-level blink detection
-# =============================================================================
+# ── MAIN PIPELINE — Camera-level blink detection ──────────────────────────────
 
 def detect_blinks_per_camera(
     df,
@@ -303,9 +299,7 @@ def detect_blinks_per_camera(
         light_on and blink_state fields patched into each indicator dict
     """
     
-    # ─────────────────────────────────────────────────────────────────────────────
-    # CONSTANTS
-    # ─────────────────────────────────────────────────────────────────────────────
+    # ── CONSTANTS ──────────────────────────────────────────────────────────────
 
     INDICATOR_COLS = [
         'rear_left_indicator',
@@ -313,7 +307,8 @@ def detect_blinks_per_camera(
         'front_left_indicator',
         'front_right_indicator',
     ]
-    
+
+    # ── HELPER FUNCTIONS ────────────────────────────────────────────────────────
     def patch_dict(val, **kwargs):
         """Inject key=value pairs into an indicator dict-string. Returns updated string."""
         s = str(val).strip() if val is not None else ''
@@ -325,7 +320,6 @@ def detect_blinks_per_camera(
             return str(d)
         except Exception:
             return val
-    
     
     def parse_amber_pct(val):
         """Safely extract amber_pct from an indicator dict-string. Returns 0.0 on failure."""
@@ -396,11 +390,6 @@ def detect_blinks_per_camera(
                 )
 
     return df
-
-
-# =============================================================================
-# PUBLIC FUNCTION 2 — Fuse camera views -> global timestamp view
-# =============================================================================
 
 
 def fuse_to_global(df_camera):
